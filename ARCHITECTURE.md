@@ -51,16 +51,19 @@ Properties the transition function satisfies, each covered by tests:
 1. **Pure and total.** No effects, clock, randomness or exceptions. An observation that does not fit the current
    phase finishes the run with `Failed(ProtocolViolation)`; it never throws.
 2. **Terminal is absorbing.** Once the phase is `Finished`, no observation produces a command or an event. Late
-   tool outcomes are recorded in the state (`settledAfterFinish`) so an unknown side effect can become known.
+   tool outcomes are recorded in the state (`lateSettlements`) so an unknown side effect can become known.
 3. **Exactly one terminal event.** `RunFinished` is emitted once, by the transition that enters `Finished`.
-4. **Each tool call executes at most once.** No call id appears in two `ExecuteTool` commands; an unknown outcome
-   is never retried automatically (ADR-0015).
+4. **No call id is sent for execution twice.** A reply with an empty, repeated or already-used call id is
+   rejected whole before any tool command; an unknown outcome is never retried automatically. This is not
+   exactly-once external execution (ADR-0015).
 5. **Command ids are deterministic.** They come from a counter in the state, so replay reproduces them.
 6. **Deterministic.** Same spec and same observation sequence give the same transitions. State collections that
    are iterated are ordered; the one set (`executedCallIds`) is used only for membership.
-7. **Valid input only.** The conversation must be non-empty and every tool result in it must answer an earlier
-   tool call. Call ids already present in the input can never be executed again.
-8. **Completed work is never aborted.** `Abort` names only commands still in flight when the run finishes.
+7. **Valid input only, unambiguous transcripts.** The conversation must be non-empty, its call ids non-empty and
+   unique, and every tool result must answer an earlier call. No transition ever adds an ambiguous call id.
+8. **Completed work is never aborted.** `Abort` names only commands still in flight when the run finishes, and
+   every aborted tool becomes `Unknown(AbortedInFlight)`.
+9. **The terminal outcome is immutable.** After the finish, only settlement accounting can change.
 
 ### 3.1 Phases and transitions
 
@@ -71,22 +74,26 @@ NotStarted
                                               (empty, or a tool result answering no earlier tool call)
 AwaitingModel(cmd, attempt, partial)
   ├─ ModelChunk(cmd, Text | ToolCall) ──────► same phase, chunk appended + TextDelta / ToolCallReceived event
+  ├─ ModelCompleted(cmd), ambiguous ids ───► rejected whole; retry as a failed attempt, or
+  │                                           Finished(Failed(InvalidModelReply))
   ├─ ModelCompleted(cmd), no tool calls ────► Finished(Succeeded(text))
   ├─ ModelCompleted(cmd), tool calls ───────► AwaitingTools + one ExecuteTool per valid call
-  │                                           (unknown tool or duplicate id: error result, never executed)
+  │                                           (unknown tool: error result, never executed)
   ├─ ModelFailed(cmd, retryable) ───────────► AwaitingModel(attempt + 1) + CallModel, while attempts remain
   └─ ModelFailed(cmd, fatal or exhausted) ──► Finished(Failed(ModelFailure))
 AwaitingTools(pending, results)
   ├─ ToolFinished(cmd, Succeeded | Failed) ─► record result; when none pending: AwaitingModel + CallModel
-  ├─ ToolFinished(cmd, Unknown), read-only ─► record "outcome unknown" result for the model; continue
-  └─ ToolFinished(cmd, Unknown), side effect► Finished(Stopped(UnknownSideEffect)) + Abort(other pending)
+  ├─ ToolFinished(cmd, Unknown), report ───► structured OutcomeUnknown result for the model; continue
+  └─ ToolFinished(cmd, Unknown), halt ─────► Finished(Stopped(UnknownToolOutcome)) + Abort(other pending)
+                                              (halt: always for side effects, optional for read-only)
 any non-terminal phase
   ├─ ToolFinished(cmd) for an unknown outcome► same phase; recorded once as a late settlement + ToolSettledLate
   ├─ DeadlineReached ───────────────────────► Finished(Stopped(BudgetExhausted(WallTime))) + Abort(in-flight)
   ├─ CancelRequested(source) ───────────────► Finished(Cancelled(source)) + Abort(in-flight)
   └─ anything else ─────────────────────────► Finished(Failed(ProtocolViolation)) + Abort(in-flight)
 Finished
-  └─ any observation ───────────────────────► unchanged; a late ToolFinished is recorded in settledAfterFinish
+  └─ any observation ───────────────────────► outcome frozen; a late ToolFinished for an unknown outcome is
+                                              recorded once in lateSettlements (accounting only)
 ```
 
 Budgets (increment 3) and approval (increment 4) add checks before `CallModel` and `ExecuteTool`.
@@ -96,13 +103,14 @@ Budgets (increment 3) and approval (increment 4) add checks before `CallModel` a
 ```scala
 enum Outcome:
   case Succeeded(text: String)          // typed output comes in M2
-  case Stopped(reason: StopReason)      // budget, unknown side effect, halting denial: expected
+  case Stopped(reason: StopReason)      // budget, unknown tool outcome, halting denial: expected
   case Failed(error: RunError)          // model failure, protocol violation
   case Cancelled(source: CancelSource)  // caller, consumer gone, runtime shutdown
 ```
 
-`Finished` also records the in-flight work that was aborted (`unresolved`), so a caller can see which side
-effects have unknown status.
+`Finished(outcome, aborted)` is immutable. Each aborted tool is also recorded as `Unknown(AbortedInFlight)`, and
+`RunState.unresolvedSideEffects` lists the side effects whose status a caller must check. Late settlements are
+accounting only (ADR-0015).
 
 ## 4. Effectful interpreter (design, increments 5–8)
 

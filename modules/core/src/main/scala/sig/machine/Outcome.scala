@@ -28,13 +28,22 @@ enum BudgetLimit derives ConfiguredCodec:
 enum StopReason derives ConfiguredCodec:
   case BudgetExhausted(limit: BudgetLimit)
 
-  /** A side-effecting tool's outcome is unknown; the run stops rather than risk repeating it (ADR-0015). */
-  case UnknownSideEffect(call: ToolCall, reason: UnknownReason)
+  /**
+   * A tool's outcome is unknown and its policy is to halt: always for side-effecting tools, optionally for
+   * read-only ones (ADR-0015).
+   */
+  case UnknownToolOutcome(call: ToolCall, effect: ToolEffect, reason: UnknownReason)
 
 /** A failure of the run itself. */
 enum RunError derives ConfiguredCodec:
   /** The model failed and no attempts remain, or the failure was not retryable. */
   case ModelFailure(error: ModelError, attempts: Int)
+
+  /**
+   * The model's replies could not be used safely (for example ambiguous tool call ids) and no attempts
+   * remain.
+   */
+  case InvalidModelReply(reason: String, attempts: Int)
 
   /** The run's input was unusable, for example an empty conversation. */
   case InvalidInput(detail: String)
@@ -42,7 +51,10 @@ enum RunError derives ConfiguredCodec:
   /** An observation did not fit the run's state. Indicates an interpreter or adapter bug. */
   case ProtocolViolation(detail: String)
 
-/** The terminal result of a run. */
+/**
+ * The terminal result of a run. Decided once by the transition that finishes the run and never changed
+ * afterwards, whatever arrives later (late settlements are accounted separately in [[RunState]]).
+ */
 enum Outcome derives ConfiguredCodec:
   /** The model produced a final answer. Typed outputs arrive in M2. */
   case Succeeded(text: String)

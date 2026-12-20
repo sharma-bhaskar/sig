@@ -26,15 +26,12 @@ final case class Trace(state: RunState, commands: Vector[Command], events: Vecto
  *
  * `transition` is total and deterministic: it never throws, reads no clock and performs no effects. Anything
  * that does not fit the current state finishes the run with [[RunError.ProtocolViolation]].
- *
- * Budget limits (increment 3) and approval (increment 4) are not enforced yet; the counters they need are
- * kept.
  */
 object Machine:
 
   def transition(spec: AgentSpec, state: RunState, obs: Observation): Transition =
     state.phase match
-      case finished: Phase.Finished => absorb(state, finished, obs)
+      case _: Phase.Finished => afterFinish(state, obs)
       case phase => active(spec, state, phase, obs)
 
   /** Folds `transition` over `observations`, starting from [[RunState.initial]]. */
@@ -49,15 +46,15 @@ object Machine:
   private def active(spec: AgentSpec, state: RunState, phase: Phase, obs: Observation): Transition =
     (phase, obs) match
       case (_, Observation.DeadlineReached) =>
-        finish(state, Outcome.Stopped(StopReason.BudgetExhausted(BudgetLimit.WallTime)))
+        finish(spec, state, Outcome.Stopped(StopReason.BudgetExhausted(BudgetLimit.WallTime)))
 
       case (_, Observation.CancelRequested(source)) =>
-        finish(state, Outcome.Cancelled(source))
+        finish(spec, state, Outcome.Cancelled(source))
 
-      case (_, Observation.ToolFinished(cmd, outcome)) if awaitingSettlement(state, cmd).isDefined =>
-        val call = awaitingSettlement(state, cmd).get
+      case (_, Observation.ToolFinished(cmd, outcome)) if pendingSettlement(state, cmd).isDefined =>
+        val call = pendingSettlement(state, cmd).get
         Transition(
-          state.copy(lateSettlements = state.lateSettlements :+ LateSettlement(cmd, call, outcome)),
+          settle(state, cmd, call, outcome),
           Vector.empty,
           Vector(RunEvent.ToolSettledLate(cmd, call, outcome))
         )
@@ -81,28 +78,37 @@ object Machine:
         toolFinished(spec, state, p, cmd, executing(p, cmd).get, outcome)
 
       case (phase, obs) =>
-        finish(
-          state,
-          Outcome.Failed(RunError.ProtocolViolation(s"${name(obs)} is not valid while ${name(phase)}"))
-        )
+        val detail = s"${name(obs)} is not valid while ${name(phase)}"
+        finish(spec, state, Outcome.Failed(RunError.ProtocolViolation(detail)))
 
   private def start(spec: AgentSpec, state: RunState, input: Vector[Message]): Transition =
     val started = RunEvent.RunStarted(input.size)
     invalidInput(input) match
       case Some(problem) =>
-        prependEvent(started, finish(state, Outcome.Failed(RunError.InvalidInput(problem))))
+        prependEvent(started, finish(spec, state, Outcome.Failed(RunError.InvalidInput(problem))))
       case None =>
-        val used = input.collect { case Message.Assistant(_, calls) => calls.map(_.id) }.flatten.toSet
-        val seeded = state.copy(transcript = input, executedCallIds = used)
-        prependEvent(started, callModel(spec, seeded, attempt = 1, newStep = true))
+        val known = input.collect { case Message.Assistant(_, calls) => calls.map(_.id) }.flatten.toSet
+        prependEvent(
+          started,
+          callModel(spec, state.copy(transcript = input, knownCallIds = known), 1, newStep = true)
+        )
 
-  /** The conversation must be non-empty, and every tool result must answer a tool call made earlier in it. */
+  /**
+   * The conversation must be non-empty, its tool call ids unambiguous (non-empty and unique), and every tool
+   * result must answer a tool call made earlier in it.
+   */
   private def invalidInput(input: Vector[Message]): Option[String] =
     def answersEarlierCall(id: CallId, before: Vector[Message]): Boolean = before.exists {
       case Message.Assistant(_, calls) => calls.exists(_.id == id)
       case _ => false
     }
+    val callIds = input.collect { case Message.Assistant(_, calls) => calls.map(_.id) }.flatten
     if input.isEmpty then Some("the conversation is empty")
+    else if callIds.exists(_.value.isEmpty) then Some("a tool call in the conversation has an empty id")
+    else if callIds.distinct.size != callIds.size then
+      Some(
+        s"tool call id '${callIds.diff(callIds.distinct).head.value}' is used more than once in the conversation"
+      )
     else
       input.zipWithIndex.collectFirst {
         case (Message.ToolResult(id, _, _), i) if !answersEarlierCall(id, input.take(i)) =>
@@ -132,58 +138,92 @@ object Machine:
       usage: Option[Usage]
   ): Transition =
     val report = usage.fold(UsageReport.Unreported)(UsageReport.Observed(_))
-    val reply = Message.Assistant(p.partial.text, p.partial.toolCalls)
-    val recorded = state.copy(
-      transcript = state.transcript :+ reply,
-      ledger = state.ledger :+ LedgerEntry(p.command, report)
-    )
+    val recorded = state.copy(ledger = state.ledger :+ LedgerEntry(p.command, report))
     val completed = RunEvent.ModelCallCompleted(p.command, report)
-    if p.partial.toolCalls.isEmpty then
-      prependEvent(completed, finish(recorded, Outcome.Succeeded(p.partial.text), inFlight = Vector.empty))
-    else prependEvent(completed, startBatch(spec, recorded, p.partial.toolCalls))
+    val calls = p.partial.toolCalls
+    ambiguity(calls, state.knownCallIds) match
+      case Some(reason) =>
+        // Nothing from this reply enters the transcript, and none of its tool calls run.
+        val rejected = retryOrFail(spec, recorded, p, RunError.InvalidModelReply(reason, p.attempt), true) {
+          retrying => RunEvent.ModelReplyRejected(p.command, reason, retrying)
+        }
+        prependEvent(completed, rejected)
+      case None =>
+        val withReply = recorded.copy(
+          transcript = recorded.transcript :+ Message.Assistant(p.partial.text, calls),
+          knownCallIds = recorded.knownCallIds ++ calls.map(_.id)
+        )
+        if calls.isEmpty then
+          prependEvent(completed, finish(spec, withReply, Outcome.Succeeded(p.partial.text), Vector.empty))
+        else prependEvent(completed, startBatch(spec, withReply, calls))
 
   /**
-   * Validates each requested call in the model's order. Valid calls are executed; the rest are answered with
-   * an error without running anything.
+   * A reply is ambiguous if a provider could not reliably match tool results to its calls: an empty call id,
+   * an id repeated within the reply, or an id already used earlier in the conversation.
+   */
+  private def ambiguity(calls: Vector[ToolCall], known: Set[CallId]): Option[String] =
+    val ids = calls.map(_.id)
+    ids
+      .collectFirst {
+        case id if id.value.isEmpty => "a tool call has an empty id"
+        case id if known.contains(id) => s"tool call id '${id.value}' was already used in this conversation"
+      }
+      .orElse(
+        ids
+          .diff(ids.distinct)
+          .headOption
+          .map(id => s"tool call id '${id.value}' appears more than once in one reply")
+      )
+
+  private def modelFailed(
+      spec: AgentSpec,
+      state: RunState,
+      p: Phase.AwaitingModel,
+      error: ModelError
+  ): Transition =
+    val recorded = state.copy(ledger = state.ledger :+ LedgerEntry(p.command, UsageReport.Unreported))
+    retryOrFail(spec, recorded, p, RunError.ModelFailure(error, p.attempt), error.retryable)(retrying =>
+      RunEvent.ModelCallFailed(p.command, error, retrying)
+    )
+
+  /** Retries the step when the policy allows; otherwise fails with `error`. `event` learns which happened. */
+  private def retryOrFail(
+      spec: AgentSpec,
+      state: RunState,
+      p: Phase.AwaitingModel,
+      error: RunError,
+      retryable: Boolean
+  )(event: Boolean => RunEvent): Transition =
+    if retryable && p.attempt < spec.retry.maxAttemptsPerCall then
+      val t = callModel(spec, state, p.attempt + 1, newStep = false)
+      prependEvent(event(t.commands.exists(_.isInstanceOf[Command.CallModel])), t)
+    else prependEvent(event(false), finish(spec, state, Outcome.Failed(error), Vector.empty))
+
+  /**
+   * Validates each requested call in the model's order; unknown tools are answered with an error, never run.
    */
   private def startBatch(spec: AgentSpec, state: RunState, calls: Vector[ToolCall]): Transition =
     val init = (state, Vector.empty[BatchEntry], Vector.empty[Command], Vector.empty[RunEvent])
     val (next, batch, commands, events) = calls.foldLeft(init) { case ((s, batch, cmds, evs), call) =>
-      rejection(spec, s, batch, call) match
-        case Some(reason) =>
-          (
-            s,
-            batch :+ BatchEntry.Answered(call, ToolResultContent.Error(reason)),
-            cmds,
-            evs :+ RunEvent.ToolCallRejected(call, reason)
-          )
-        case None =>
-          val id = CommandId(s.nextCommandId)
-          (
-            s.copy(
-              nextCommandId = s.nextCommandId + 1,
-              toolCalls = s.toolCalls + 1,
-              executedCallIds = s.executedCallIds + call.id
-            ),
-            batch :+ BatchEntry.Executing(id, call),
-            cmds :+ Command.ExecuteTool(id, call),
-            evs :+ RunEvent.ToolExecutionRequested(id, call)
-          )
+      if spec.tool(call.name).isEmpty then
+        val reason = s"unknown tool '${call.name.value}'; the call was not executed"
+        (
+          s,
+          batch :+ BatchEntry.Answered(call, ToolResultContent.Error(reason)),
+          cmds,
+          evs :+ RunEvent.ToolCallRejected(call, reason)
+        )
+      else
+        val id = CommandId(s.nextCommandId)
+        (
+          s.copy(nextCommandId = s.nextCommandId + 1, toolCalls = s.toolCalls + 1),
+          batch :+ BatchEntry.Executing(id, call),
+          cmds :+ Command.ExecuteTool(id, call),
+          evs :+ RunEvent.ToolExecutionRequested(id, call)
+        )
     }
     if commands.isEmpty then appendEvents(events, completeBatch(spec, next, batch))
     else Transition(next.copy(phase = Phase.AwaitingTools(batch)), commands, events)
-
-  private def rejection(
-      spec: AgentSpec,
-      state: RunState,
-      batch: Vector[BatchEntry],
-      call: ToolCall
-  ): Option[String] =
-    if state.executedCallIds.contains(call.id) || batch.exists(_.call.id == call.id) then
-      Some(s"duplicate tool call id '${call.id.value}'; the call was not executed")
-    else if spec.tool(call.name).isEmpty then
-      Some(s"unknown tool '${call.name.value}'; the call was not executed")
-    else None
 
   private def toolFinished(
       spec: AgentSpec,
@@ -194,23 +234,29 @@ object Machine:
       outcome: ToolOutcome
   ): Transition =
     val finished = RunEvent.ToolFinished(cmd, call, outcome)
-    val effect = spec.tool(call.name).fold(ToolEffect.SideEffecting)(_.effect)
+    val tool = spec.tool(call.name)
+    val effect = tool.fold(ToolEffect.SideEffecting)(_.effect)
+    val onUnknown = tool.fold(UnknownOutcomePolicy.Halt)(_.onUnknown)
     outcome match
-      case ToolOutcome.Unknown(reason) if effect == ToolEffect.SideEffecting =>
+      case ToolOutcome.Unknown(reason) if onUnknown == UnknownOutcomePolicy.Halt =>
         val recorded =
-          state.copy(unknownOutcomes = state.unknownOutcomes :+ UnknownOutcome(cmd, call, reason))
+          state.copy(unknownOutcomes = state.unknownOutcomes :+ UnknownOutcome(cmd, call, effect, reason))
         val stillRunning = inFlightOf(p).filterNot(_.command == cmd)
-        val outcome = Outcome.Stopped(StopReason.UnknownSideEffect(call, reason))
-        prependEvent(finished, finish(recorded, outcome, stillRunning))
+        val stop = Outcome.Stopped(StopReason.UnknownToolOutcome(call, effect, reason))
+        prependEvent(finished, finish(spec, recorded, stop, stillRunning))
       case _ =>
-        val content = outcome match
-          case ToolOutcome.Succeeded(output) => ToolResultContent.Output(output)
-          case ToolOutcome.Failed(message) => ToolResultContent.Error(message)
-          case ToolOutcome.Unknown(reason) => ToolResultContent.OutcomeUnknown(reason)
-        val unknowns = outcome match
-          case ToolOutcome.Unknown(reason) => state.unknownOutcomes :+ UnknownOutcome(cmd, call, reason)
-          case _ => state.unknownOutcomes
-        val batch = p.batch.map(e => if isExecuting(cmd)(e) then BatchEntry.Answered(call, content) else e)
+        val (content, unknowns) = outcome match
+          case ToolOutcome.Succeeded(output) => (ToolResultContent.Output(output), state.unknownOutcomes)
+          case ToolOutcome.Failed(message) => (ToolResultContent.Error(message), state.unknownOutcomes)
+          case ToolOutcome.Unknown(reason) =>
+            (
+              ToolResultContent.OutcomeUnknown(reason),
+              state.unknownOutcomes :+ UnknownOutcome(cmd, call, effect, reason)
+            )
+        val batch = p.batch.map {
+          case BatchEntry.Executing(`cmd`, c) => BatchEntry.Answered(c, content)
+          case e => e
+        }
         val recorded = state.copy(phase = Phase.AwaitingTools(batch), unknownOutcomes = unknowns)
         if batch.exists(_.isInstanceOf[BatchEntry.Executing]) then
           Transition(recorded, Vector.empty, Vector(finished))
@@ -223,80 +269,72 @@ object Machine:
     }
     callModel(spec, state.copy(transcript = state.transcript ++ results), attempt = 1, newStep = true)
 
-  private def modelFailed(
-      spec: AgentSpec,
-      state: RunState,
-      p: Phase.AwaitingModel,
-      error: ModelError
-  ): Transition =
-    val willRetry = error.retryable && p.attempt < spec.retry.maxAttemptsPerCall
-    val recorded = state.copy(ledger = state.ledger :+ LedgerEntry(p.command, UsageReport.Unreported))
-    val failed = RunEvent.ModelCallFailed(p.command, error, willRetry)
-    if willRetry then prependEvent(failed, callModel(spec, recorded, p.attempt + 1, newStep = false))
-    else
-      val outcome = Outcome.Failed(RunError.ModelFailure(error, p.attempt))
-      prependEvent(failed, finish(recorded, outcome, inFlight = Vector.empty))
-
-  // ---- finishing and the terminal phase ----
+  // ---- finishing, and accounting after the finish ----
 
   /** Enters `Finished`, aborting whatever the current phase is waiting for. */
-  private def finish(state: RunState, outcome: Outcome): Transition =
-    finish(state, outcome, inFlightOf(state.phase))
+  private def finish(spec: AgentSpec, state: RunState, outcome: Outcome): Transition =
+    finish(spec, state, outcome, inFlightOf(state.phase))
 
   /**
    * Enters `Finished`, aborting exactly `inFlight`. The only place `RunFinished` is emitted.
    *
-   * Callers that have just answered the work they were waiting for pass only what is still outstanding, so a
-   * completed call is never aborted. An aborted model call gets an `Unreported` ledger entry.
+   * Callers that have just answered the work they were waiting for pass only what is still outstanding, so
+   * completed work is never aborted. An aborted model call gets an `Unreported` ledger entry. Every aborted
+   * tool becomes an unknown outcome: Sig cannot say whether its effect happened (ADR-0015).
    */
-  private def finish(state: RunState, outcome: Outcome, inFlight: Vector[InFlight]): Transition =
-    val aborted = inFlight.collect { case InFlight.ModelCall(cmd) =>
+  private def finish(
+      spec: AgentSpec,
+      state: RunState,
+      outcome: Outcome,
+      inFlight: Vector[InFlight]
+  ): Transition =
+    val abortedCalls = inFlight.collect { case InFlight.ModelCall(cmd) =>
       LedgerEntry(cmd, UsageReport.Unreported)
     }
-    val ledger = state.ledger ++ aborted
-    val next = state.copy(phase = Phase.Finished(outcome, inFlight), ledger = ledger)
+    val abortedTools = inFlight.collect { case InFlight.ToolExecution(cmd, call) =>
+      UnknownOutcome(cmd, call, effectOf(spec, call), UnknownReason.AbortedInFlight)
+    }
+    val next = state.copy(
+      phase = Phase.Finished(outcome, inFlight),
+      ledger = state.ledger ++ abortedCalls,
+      unknownOutcomes = state.unknownOutcomes ++ abortedTools
+    )
     val abort = Option.when(inFlight.nonEmpty)(Command.Abort(inFlight.map(_.command))).toVector
     Transition(next, abort, Vector(RunEvent.RunFinished(outcome)))
 
   /**
-   * Terminal is absorbing: no commands and no events. The first real outcome of aborted or unknown tool work
-   * is still recorded, so an unknown side effect can become known.
+   * After the finish, the execution record is frozen: no commands, no events, same phase and outcome. The
+   * first real outcome of an unknown tool is still recorded in the settlement accounting.
    */
-  private def absorb(state: RunState, finished: Phase.Finished, obs: Observation): Transition =
+  private def afterFinish(state: RunState, obs: Observation): Transition =
     obs match
-      case Observation.ToolFinished(cmd, outcome) =>
-        val aborted = finished.unresolved.collectFirst { case InFlight.ToolExecution(`cmd`, call) => call }
-        aborted.orElse(awaitingSettlement(state, cmd)) match
-          case Some(call) if !state.lateSettlements.exists(_.command == cmd) =>
-            Transition(
-              state.copy(lateSettlements = state.lateSettlements :+ LateSettlement(cmd, call, outcome)),
-              Vector.empty,
-              Vector.empty
-            )
-          case _ => Transition(state, Vector.empty, Vector.empty)
+      case Observation.ToolFinished(cmd, outcome) if pendingSettlement(state, cmd).isDefined =>
+        Transition(settle(state, cmd, pendingSettlement(state, cmd).get, outcome), Vector.empty, Vector.empty)
       case _ => Transition(state, Vector.empty, Vector.empty)
 
-  // ---- helpers ----
+  private def settle(state: RunState, cmd: CommandId, call: ToolCall, outcome: ToolOutcome): RunState =
+    state.copy(lateSettlements = state.lateSettlements :+ LateSettlement(cmd, call, outcome))
 
-  /** A tool reported as unknown and not yet settled. */
-  private def awaitingSettlement(state: RunState, cmd: CommandId): Option[ToolCall] =
+  /** An unknown tool outcome that has not settled yet. */
+  private def pendingSettlement(state: RunState, cmd: CommandId): Option[ToolCall] =
     state.unknownOutcomes
       .find(_.command == cmd)
       .filterNot(_ => state.lateSettlements.exists(_.command == cmd))
       .map(_.call)
 
-  private def executing(p: Phase.AwaitingTools, cmd: CommandId): Option[ToolCall] =
-    p.batch.collectFirst { case BatchEntry.Executing(`cmd`, call) => call }
+  // ---- helpers ----
 
-  private def isExecuting(cmd: CommandId)(e: BatchEntry): Boolean = e match
-    case BatchEntry.Executing(c, _) => c == cmd
-    case _ => false
+  private def effectOf(spec: AgentSpec, call: ToolCall): ToolEffect =
+    spec.tool(call.name).fold(ToolEffect.SideEffecting)(_.effect)
 
   private def inFlightOf(phase: Phase): Vector[InFlight] = phase match
     case Phase.AwaitingModel(cmd, _, _) => Vector(InFlight.ModelCall(cmd))
     case Phase.AwaitingTools(batch) =>
       batch.collect { case BatchEntry.Executing(cmd, call) => InFlight.ToolExecution(cmd, call) }
     case _ => Vector.empty
+
+  private def executing(p: Phase.AwaitingTools, cmd: CommandId): Option[ToolCall] =
+    p.batch.collectFirst { case BatchEntry.Executing(`cmd`, call) => call }
 
   private def prependEvent(event: RunEvent, t: Transition): Transition = t.copy(events = event +: t.events)
 

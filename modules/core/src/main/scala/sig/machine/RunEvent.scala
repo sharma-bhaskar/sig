@@ -35,9 +35,17 @@ enum RunEvent derives ConfiguredCodec:
   case TextDelta(command: CommandId, text: String)
   case ToolCallReceived(command: CommandId, call: ToolCall)
   case ModelCallCompleted(command: CommandId, usage: UsageReport)
-  case ModelCallFailed(command: CommandId, error: ModelError, willRetry: Boolean)
 
-  /** The call was not executed (unknown tool or duplicate call id); the model receives an error result. */
+  /** `retrying` is true when this same transition issued the retry. */
+  case ModelCallFailed(command: CommandId, error: ModelError, retrying: Boolean)
+
+  /**
+   * The model's reply could not be used safely, so none of it entered the transcript and none of its tool
+   * calls ran. Counts as a failed attempt. `retrying` is true when this same transition issued the retry.
+   */
+  case ModelReplyRejected(command: CommandId, reason: String, retrying: Boolean)
+
+  /** The model asked for a tool the spec does not declare. It was not run; the model gets an error result. */
   case ToolCallRejected(call: ToolCall, reason: String)
 
   /** The machine issued `ExecuteTool`. The tool has been requested, not necessarily started. */

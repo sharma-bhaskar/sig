@@ -81,9 +81,16 @@ object AgentSpec:
       retry: RetryPolicy = RetryPolicy.default
   ): Either[String, AgentSpec] =
     val duplicates = tools.groupBy(_.name).collect { case (n, ts) if ts.size > 1 => n.value }.toVector.sorted
+    val unsafeUnknown = tools.collect {
+      case t if t.effect == ToolEffect.SideEffecting && t.onUnknown != UnknownOutcomePolicy.Halt =>
+        t.name.value
+    }
     val problems = Vector(
       Option.when(duplicates.nonEmpty)(s"duplicate tool names: ${duplicates.mkString(", ")}"),
       Option.when(tools.exists(_.name.value.isEmpty))("a tool name is empty"),
+      Option.when(unsafeUnknown.nonEmpty)(
+        s"side-effecting tools must halt on an unknown outcome (ADR-0015): ${unsafeUnknown.mkString(", ")}"
+      ),
       Option.when(budget.maxModelCalls < 1)("budget.maxModelCalls must be at least 1"),
       Option.when(budget.maxToolCalls < 0)("budget.maxToolCalls must not be negative"),
       Option.when(budget.maxConcurrentTools < 1)("budget.maxConcurrentTools must be at least 1"),

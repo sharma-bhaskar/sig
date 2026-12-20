@@ -165,19 +165,19 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
       }
     }
 
-  property("an unknown outcome of a side-effecting tool stops the run in that same transition"):
+  property("an unknown outcome of a tool whose policy is to halt stops the run in that same transition"):
     forAll(genRun(60)) { obs =>
       stepsOf(obs).forall { case (before, o, t) =>
         val executingSideEffect = (before.phase, o) match
           case (Phase.AwaitingTools(batch), ToolFinished(cmd, _: ToolOutcome.Unknown)) =>
             batch.exists {
               case BatchEntry.Executing(`cmd`, call) =>
-                spec.tool(call.name).exists(_.effect == ToolEffect.SideEffecting)
+                spec.tool(call.name).exists(_.onUnknown == UnknownOutcomePolicy.Halt)
               case _ => false
             }
           case _ => false
         !executingSideEffect || (t.state.outcome match
-          case Some(Outcome.Stopped(_: StopReason.UnknownSideEffect)) =>
+          case Some(Outcome.Stopped(_: StopReason.UnknownToolOutcome)) =>
             !t.commands.exists(_.isInstanceOf[Command.ExecuteTool])
           case _ => false)
       }
@@ -229,6 +229,44 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
       }
     }
 
+  property("the transcript never contains an ambiguous tool call id"):
+    forAll(genAny) { obs =>
+      val ids = Machine
+        .run(spec, obs)
+        .state
+        .transcript
+        .collect { case Message.Assistant(_, calls) => calls.map(_.id) }
+        .flatten
+      ids.forall(_.value.nonEmpty) && ids.distinct == ids
+    }
+
+  property("every tool execution aborted at the finish is recorded as an unknown outcome"):
+    forAll(genAny) { obs =>
+      val state = Machine.run(spec, obs).state
+      state.phase match
+        case Phase.Finished(_, aborted) =>
+          aborted
+            .collect { case InFlight.ToolExecution(cmd, _) => cmd }
+            .forall(cmd =>
+              state.unknownOutcomes.exists(u => u.command == cmd && u.reason == UnknownReason.AbortedInFlight)
+            )
+        case _ => true
+    }
+
+  property("after the finish the execution record is frozen; only settlement accounting may grow"):
+    forAll(genAny) { obs =>
+      stepsOf(obs).forall { case (before, _, t) =>
+        !before.isFinished || {
+          val (b, a) = (before, t.state)
+          a.phase == b.phase && a.transcript == b.transcript && a.ledger == b.ledger && a.modelCalls == b.modelCalls &&
+          a.toolCalls == b.toolCalls && a.unknownOutcomes == b.unknownOutcomes &&
+          a.lateSettlements.startsWith(
+            b.lateSettlements
+          ) && a.lateSettlements.size - b.lateSettlements.size <= 1
+        }
+      }
+    }
+
   property("late settlements are recorded at most once per command"):
     forAll(genAny) { obs =>
       val settled = Machine.run(spec, obs).state.lateSettlements.map(_.command)
@@ -240,7 +278,7 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
     val outcomes = samples.flatMap(_.outcome)
     assert(outcomes.exists(_.isInstanceOf[Outcome.Succeeded]), "no success")
     assert(
-      outcomes.exists { case Outcome.Stopped(_: StopReason.UnknownSideEffect) => true; case _ => false },
+      outcomes.exists { case Outcome.Stopped(_: StopReason.UnknownToolOutcome) => true; case _ => false },
       "no unknown side effect"
     )
     assert(

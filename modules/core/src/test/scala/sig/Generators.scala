@@ -104,7 +104,10 @@ object Generators:
   val genOutcome: Gen[Outcome] = Gen.oneOf(
     genText.map(Outcome.Succeeded(_)),
     Gen.oneOf(BudgetLimit.values.toSeq).map(l => Outcome.Stopped(StopReason.BudgetExhausted(l))),
-    Gen.zip(genToolCall, genUnknownReason).map((c, r) => Outcome.Stopped(StopReason.UnknownSideEffect(c, r))),
+    Gen
+      .zip(genToolCall, Gen.oneOf(ToolEffect.values.toSeq), genUnknownReason)
+      .map((c, e, r) => Outcome.Stopped(StopReason.UnknownToolOutcome(c, e, r))),
+    Gen.zip(genText, Gen.choose(1, 5)).map((r, n) => Outcome.Failed(RunError.InvalidModelReply(r, n))),
     Gen.zip(genModelError, Gen.choose(1, 5)).map((e, n) => Outcome.Failed(RunError.ModelFailure(e, n))),
     genText.map(d => Outcome.Failed(RunError.InvalidInput(d))),
     genText.map(d => Outcome.Failed(RunError.ProtocolViolation(d))),
@@ -118,6 +121,7 @@ object Generators:
     Gen.zip(genCommandId, genToolCall).map(RunEvent.ToolCallReceived(_, _)),
     Gen.zip(genCommandId, genUsageReport).map(RunEvent.ModelCallCompleted(_, _)),
     Gen.zip(genCommandId, genModelError, Gen.oneOf(true, false)).map(RunEvent.ModelCallFailed(_, _, _)),
+    Gen.zip(genCommandId, genText, Gen.oneOf(true, false)).map(RunEvent.ModelReplyRejected(_, _, _)),
     Gen.zip(genToolCall, genText).map(RunEvent.ToolCallRejected(_, _)),
     Gen.zip(genCommandId, genToolCall).map(RunEvent.ToolExecutionRequested(_, _)),
     Gen.zip(genCommandId, genToolCall, genToolOutcome).map(RunEvent.ToolFinished(_, _, _)),

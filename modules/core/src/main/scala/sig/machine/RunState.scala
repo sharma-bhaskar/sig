@@ -27,26 +27,32 @@ final case class PartialReply(text: String, toolCalls: Vector[ToolCall]):
 object PartialReply:
   val empty: PartialReply = PartialReply("", Vector.empty)
 
-/** A tool call in the current batch: either sent for execution or answered without running. */
+/** A tool call in the current batch, in the model's call order. */
 enum BatchEntry:
+  /** Sent for execution with `ExecuteTool(command, call)`. */
   case Executing(command: CommandId, call: ToolCall)
+
+  /** Answered without (further) execution: a result, an error, or an unknown outcome. */
   case Answered(call: ToolCall, content: ToolResultContent)
 
   def call: ToolCall
 
-/** Work that was still in flight when the run finished. Its effect may or may not have happened. */
+/** Work that was still in flight when the run finished, and was aborted. */
 enum InFlight:
   case ModelCall(command: CommandId)
   case ToolExecution(command: CommandId, call: ToolCall)
 
   def command: CommandId
 
-/** A tool whose outcome Sig does not know (ADR-0015). It may still settle later. */
-final case class UnknownOutcome(command: CommandId, call: ToolCall, reason: UnknownReason)
+/**
+ * A tool whose outcome Sig does not know (ADR-0015): reported as unknown, or aborted while in flight. Its
+ * effect may or may not have happened.
+ */
+final case class UnknownOutcome(command: CommandId, call: ToolCall, effect: ToolEffect, reason: UnknownReason)
 
 /**
- * The real outcome of a tool that was earlier unknown or aborted, reported after Sig stopped waiting for it.
- * It is recorded for inspection and never changes what the run decided.
+ * The real outcome of a tool whose outcome was unknown, reported after Sig stopped waiting for it. Accounting
+ * only: it never resumes the run, never reaches the model, and never changes the terminal outcome.
  */
 final case class LateSettlement(command: CommandId, call: ToolCall, outcome: ToolOutcome)
 
@@ -56,16 +62,21 @@ enum Phase:
 
   case AwaitingModel(command: CommandId, attempt: Int, partial: PartialReply)
 
-  /**
-   * Entries keep the model's call order; results are written to the transcript in that order once all are in.
-   */
+  /** Results are written to the transcript in the model's call order once every entry is answered. */
   case AwaitingTools(batch: Vector[BatchEntry])
 
-  /** Terminal. `unresolved` lists in-flight work that was aborted. */
-  case Finished(outcome: Outcome, unresolved: Vector[InFlight])
+  /**
+   * Terminal and immutable: no later observation changes `outcome` or `aborted`. `aborted` is the work that
+   * was in flight when the run finished.
+   */
+  case Finished(outcome: Outcome, aborted: Vector[InFlight])
 
 /**
  * The machine's state: a plain value that can be printed, compared and, later, persisted.
+ *
+ * Two kinds of information are kept apart. The execution record (`phase`, `transcript`, counters, `ledger`)
+ * is decided by transitions and frozen once the run finishes. The settlement accounting (`unknownOutcomes`,
+ * `lateSettlements`) can still grow after the run finishes, as real outcomes of unknown work arrive.
  *
  * @param step
  *   model turns started, from 1; retries do not advance it
@@ -73,13 +84,14 @@ enum Phase:
  *   every `CallModel` issued, including retries (ADR-0006)
  * @param toolCalls
  *   every `ExecuteTool` issued
- * @param executedCallIds
- *   call ids already used, in the input conversation or sent for execution, so none is executed twice
- *   (ADR-0015). Used for membership only, never iterated, so hash ordering cannot affect determinism.
+ * @param knownCallIds
+ *   tool call ids already present in the conversation. A reply reusing one is rejected, so a call id is sent
+ *   for execution at most once per run. Used for membership only, never iterated, so hash ordering cannot
+ *   affect determinism.
  * @param unknownOutcomes
- *   tools whose outcome was reported as unknown, in the order reported
+ *   tools whose outcome became unknown, in the order it happened
  * @param lateSettlements
- *   real outcomes that arrived later for unknown or aborted tools, in the order observed
+ *   real outcomes that later arrived for unknown tools, in the order observed; at most one per command
  */
 final case class RunState(
     phase: Phase,
@@ -88,7 +100,7 @@ final case class RunState(
     modelCalls: Int,
     toolCalls: Int,
     nextCommandId: Long,
-    executedCallIds: Set[CallId],
+    knownCallIds: Set[CallId],
     ledger: Vector[LedgerEntry],
     unknownOutcomes: Vector[UnknownOutcome],
     lateSettlements: Vector[LateSettlement]
@@ -101,6 +113,13 @@ final case class RunState(
     case Phase.Finished(outcome, _) => Some(outcome)
     case _ => None
 
+  /**
+   * Side-effecting tools whose outcome is unknown and has not settled since: the effects a caller must check.
+   */
+  def unresolvedSideEffects: Vector[UnknownOutcome] =
+    val settled = lateSettlements.map(_.command).toSet
+    unknownOutcomes.filter(u => u.effect == ToolEffect.SideEffecting && !settled.contains(u.command))
+
 object RunState:
   val initial: RunState = RunState(
     phase = Phase.NotStarted,
@@ -109,7 +128,7 @@ object RunState:
     modelCalls = 0,
     toolCalls = 0,
     nextCommandId = 1L,
-    executedCallIds = Set.empty,
+    knownCallIds = Set.empty,
     ledger = Vector.empty,
     unknownOutcomes = Vector.empty,
     lateSettlements = Vector.empty

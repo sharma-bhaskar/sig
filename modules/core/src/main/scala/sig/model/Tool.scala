@@ -20,7 +20,7 @@ import io.circe.Json
 import io.circe.derivation.ConfiguredCodec
 import JsonConfig.given
 
-/** Whether a tool changes anything outside the run. Decides how an unknown outcome is handled (ADR-0015). */
+/** Whether a tool changes anything outside the run. Decides the safe defaults for its other policies. */
 enum ToolEffect derives ConfiguredCodec:
   case ReadOnly, SideEffecting
 
@@ -32,21 +32,53 @@ enum CancellationMode derives ConfiguredCodec:
   /** Never start after cancellation is requested; if running, wait for it to finish. */
   case Uninterruptible
 
+/** What the run does when a tool's outcome is unknown (ADR-0015). */
+enum UnknownOutcomePolicy derives ConfiguredCodec:
+  /** Tell the model the outcome is unknown, as a structured result, and continue. Read-only tools only. */
+  case ReportToModel
+
+  /** Stop the run. Required for side-effecting tools. */
+  case Halt
+
 /**
  * The static description of a tool, as the machine and the model see it. The executable body lives in the
- * interpreter layer.
+ * interpreter layer. Build with [[ToolSpec.readOnly]] or [[ToolSpec.sideEffecting]] to get safe defaults.
  */
 final case class ToolSpec(
     name: ToolName,
     description: String,
     inputSchema: Json,
     effect: ToolEffect,
-    cancellation: CancellationMode
+    cancellation: CancellationMode,
+    onUnknown: UnknownOutcomePolicy
 ) derives ConfiguredCodec
 
+object ToolSpec:
+  /** Defaults: cooperative cancellation; an unknown outcome is reported to the model. */
+  def readOnly(name: ToolName, description: String, inputSchema: Json): ToolSpec =
+    ToolSpec(
+      name,
+      description,
+      inputSchema,
+      ToolEffect.ReadOnly,
+      CancellationMode.Cooperative,
+      UnknownOutcomePolicy.ReportToModel
+    )
+
+  /** Defaults: cooperative cancellation; an unknown outcome halts the run. */
+  def sideEffecting(name: ToolName, description: String, inputSchema: Json): ToolSpec =
+    ToolSpec(
+      name,
+      description,
+      inputSchema,
+      ToolEffect.SideEffecting,
+      CancellationMode.Cooperative,
+      UnknownOutcomePolicy.Halt
+    )
+
 /**
- * Why Sig does not know a tool's outcome. In each case the tool body had not returned when Sig stopped
- * waiting.
+ * Why Sig does not know a tool's outcome. In every case the effect may or may not have happened, and Sig
+ * never repeats the call to find out (ADR-0015).
  */
 enum UnknownReason derives ConfiguredCodec:
   /** The per-tool timeout elapsed. The body may still be running. */
@@ -55,14 +87,24 @@ enum UnknownReason derives ConfiguredCodec:
   /** The tool did not stop within the cancellation grace period and was left running. */
   case Abandoned
 
-  /** The run was cancelled while the tool was in flight. */
-  case CancelledInFlight
+  /** The run finished (cancelled, deadline, failure) while the tool was in flight, and Sig aborted it. */
+  case AbortedInFlight
+
+  /**
+   * The tool body raised an unexpected error part-way through. The interpreter reports a side-effecting
+   * tool's unexpected error this way rather than as [[ToolOutcome.Failed]], because the effect may have been
+   * applied.
+   */
+  case FailedDuringExecution
 
 /** The result of executing a tool, as observed by the interpreter. */
 enum ToolOutcome derives ConfiguredCodec:
   case Succeeded(output: Json)
 
-  /** The tool body reported failure, or its arguments failed to decode so the body never ran. */
+  /**
+   * A known failure with no effect applied: the tool declared it failed cleanly, or its arguments failed to
+   * decode so the body never ran. Anything less certain is [[ToolOutcome.Unknown]].
+   */
   case Failed(message: String)
 
   /** See [[UnknownReason]]. Never retried automatically (ADR-0015). */

@@ -78,7 +78,26 @@ class TransitionSuite extends munit.FunSuite:
       )
     )
 
-  test("a conversation that already contains tool calls is accepted, and their ids cannot be reused"):
+  test("a conversation with ambiguous tool call ids is invalid input"):
+    val dup = Vector(
+      Message.User("hi"),
+      Message.Assistant("", Vector(call("a", search), call("a", lookup)))
+    )
+    assertEquals(
+      outcomeOf(Started(dup)),
+      Some(
+        Outcome.Failed(RunError.InvalidInput("tool call id 'a' is used more than once in the conversation"))
+      )
+    )
+    val empty = Vector(Message.User("hi"), Message.Assistant("", Vector(call("", search))))
+    assertEquals(
+      outcomeOf(Started(empty)),
+      Some(Outcome.Failed(RunError.InvalidInput("a tool call in the conversation has an empty id")))
+    )
+
+  test(
+    "a conversation that already contains tool calls is accepted, and a reply reusing their ids is rejected"
+  ):
     val earlier = call("c1", refund)
     val input = Vector(
       Message.User("refund A-17"),
@@ -92,10 +111,16 @@ class TransitionSuite extends munit.FunSuite:
       ModelCompleted(cmd(1), None)
     )
     assertEquals(state.toolCalls, 0)
-    assert(ts.flatMap(_.events).exists {
-      case RunEvent.ToolCallRejected(c, reason) => c == earlier && reason.startsWith("duplicate tool call id")
-      case _ => false
-    })
+    assertEquals(state.transcript, input)
+    assert(
+      ts.last.events.contains(
+        RunEvent.ModelReplyRejected(
+          cmd(1),
+          "tool call id 'c1' was already used in this conversation",
+          retrying = true
+        )
+      )
+    )
 
   test("valid tool calls execute; an unknown tool is answered with an error and never executed"):
     val (state, ts) = steps(
@@ -157,19 +182,69 @@ class TransitionSuite extends munit.FunSuite:
       )
     )
 
-  test("a call id repeated in one reply, or reused from an earlier step, is never executed twice"):
+  test("a reply with a repeated call id is rejected whole: nothing runs, nothing enters the transcript"):
     val (state, ts) = steps(
       Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.Text("Checking.")),
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", refund))),
+      ModelCompleted(cmd(1), Some(Usage(10, 5)))
+    )
+    assertEquals(state.transcript, hello)
+    assertEquals(state.toolCalls, 0)
+    assert(!ts.last.commands.exists(_.isInstanceOf[Command.ExecuteTool]))
+    assertEquals(
+      ts.last.events.take(2),
+      Vector(
+        RunEvent.ModelCallCompleted(cmd(1), UsageReport.Observed(Usage(10, 5))),
+        RunEvent.ModelReplyRejected(
+          cmd(1),
+          "tool call id 'c1' appears more than once in one reply",
+          retrying = true
+        )
+      )
+    )
+    // The rejected reply counts as a failed attempt of the same step, and the retry as another model call.
+    assertEquals((state.step, state.modelCalls), (1, 2))
+    assertEquals(ts.last.commands.collect { case c: Command.CallModel => c.attempt }, Vector(2))
+
+  test("a reply with an empty call id, or reusing an id from an earlier step, is rejected"):
+    val (_, empty) = steps(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("", search))),
+      ModelCompleted(cmd(1), None)
+    )
+    assert(empty.last.events.exists {
+      case RunEvent.ModelReplyRejected(_, "a tool call has an empty id", true) => true
+      case _ => false
+    })
+    val (state, reused) = steps(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
       ModelCompleted(cmd(1), None),
       ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True)),
       ModelChunkReceived(cmd(3), ModelChunk.ToolCallChunk(call("c1", refund))),
       ModelCompleted(cmd(3), None)
     )
-    val executed = ts.flatMap(_.commands).collect { case Command.ExecuteTool(_, c) => c }
+    val executed = reused.flatMap(_.commands).collect { case Command.ExecuteTool(_, c) => c }
     assertEquals(executed, Vector(call("c1", search)))
     assertEquals(state.toolCalls, 1)
+
+  test("ambiguous replies on every attempt fail the run as an invalid model reply"):
+    val dup = Vector(
+      ModelChunkReceived(_: CommandId, ModelChunk.ToolCallChunk(call("x", search))),
+      ModelChunkReceived(_: CommandId, ModelChunk.ToolCallChunk(call("x", lookup)))
+    )
+    val obs = Vector(Started(hello)) ++ dup.map(_(cmd(1))) ++ Vector(ModelCompleted(cmd(1), None)) ++
+      dup.map(_(cmd(2))) ++ Vector(ModelCompleted(cmd(2), None))
+    val trace = Machine.run(spec, obs)
+    assertEquals(
+      trace.state.outcome,
+      Some(
+        Outcome.Failed(RunError.InvalidModelReply("tool call id 'x' appears more than once in one reply", 2))
+      )
+    )
+    assert(!trace.commands.exists(_.isInstanceOf[Command.ExecuteTool]))
 
   test("a retryable model failure retries the same step, and the retry counts as a model call"):
     val error = ModelError("overloaded", retryable = true)
@@ -178,7 +253,7 @@ class TransitionSuite extends munit.FunSuite:
       ts.last.commands,
       Vector(Command.CallModel(cmd(2), ModelRequest(spec.instructions, hello, spec.tools), 2))
     )
-    assertEquals(ts.last.events.head, RunEvent.ModelCallFailed(cmd(1), error, willRetry = true))
+    assertEquals(ts.last.events.head, RunEvent.ModelCallFailed(cmd(1), error, retrying = true))
     assertEquals((state.step, state.modelCalls), (1, 2))
     assertEquals(state.ledger, Vector(LedgerEntry(cmd(1), UsageReport.Unreported)))
 
@@ -207,21 +282,28 @@ class TransitionSuite extends munit.FunSuite:
       Some(Outcome.Failed(RunError.ModelFailure(fatal, attempts = 1)))
     )
 
-  test("a deadline while tools run stops the run and aborts the tools still executing"):
+  test(
+    "a deadline while tools run stops the run, aborts the tools still executing, and records them as unknown"
+  ):
     val (state, ts) = steps(
       Started(hello),
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
-      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c2", lookup))),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c2", refund))),
       ModelCompleted(cmd(1), None),
       ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True)),
       DeadlineReached
     )
-    assertEquals(state.outcome, Some(Outcome.Stopped(StopReason.BudgetExhausted(BudgetLimit.WallTime))))
+    val stopped = Outcome.Stopped(StopReason.BudgetExhausted(BudgetLimit.WallTime))
+    assertEquals(state.outcome, Some(stopped))
     assertEquals(ts.last.commands, Vector(Command.Abort(Vector(cmd(3)))))
     assertEquals(
       state.phase,
-      Phase.Finished(state.outcome.get, Vector(InFlight.ToolExecution(cmd(3), call("c2", lookup))))
+      Phase.Finished(stopped, Vector(InFlight.ToolExecution(cmd(3), call("c2", refund))))
     )
+    // The refund was in flight: whether it happened is unknown, and the run says so.
+    val unknown =
+      UnknownOutcome(cmd(3), call("c2", refund), ToolEffect.SideEffecting, UnknownReason.AbortedInFlight)
+    assertEquals(state.unresolvedSideEffects, Vector(unknown))
 
   test("cancelling mid-stream aborts the model call and records its usage as unreported"):
     val (state, ts) = steps(
@@ -248,13 +330,56 @@ class TransitionSuite extends munit.FunSuite:
     )
     assertEquals(
       state.outcome,
-      Some(Outcome.Stopped(StopReason.UnknownSideEffect(call("c1", refund), UnknownReason.TimedOut)))
+      Some(
+        Outcome.Stopped(
+          StopReason.UnknownToolOutcome(call("c1", refund), ToolEffect.SideEffecting, UnknownReason.TimedOut)
+        )
+      )
     )
     assertEquals(ts.last.commands, Vector(Command.Abort(Vector(cmd(3)))))
     assertEquals(
       state.unknownOutcomes,
-      Vector(UnknownOutcome(cmd(2), call("c1", refund), UnknownReason.TimedOut))
+      Vector(
+        UnknownOutcome(cmd(2), call("c1", refund), ToolEffect.SideEffecting, UnknownReason.TimedOut),
+        UnknownOutcome(cmd(3), call("c2", search), ToolEffect.ReadOnly, UnknownReason.AbortedInFlight)
+      )
     )
+    assertEquals(state.unresolvedSideEffects.map(_.command), Vector(cmd(2)))
+
+  test("a read-only tool configured to halt stops the run on an unknown outcome"):
+    val strict = specWith(searchSpec.copy(onUnknown = UnknownOutcomePolicy.Halt))
+    val trace = Machine.run(
+      strict,
+      Vector(
+        Started(hello),
+        ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
+        ModelCompleted(cmd(1), None),
+        ToolFinished(cmd(2), ToolOutcome.Unknown(UnknownReason.Abandoned))
+      )
+    )
+    assertEquals(
+      trace.state.outcome,
+      Some(
+        Outcome.Stopped(
+          StopReason.UnknownToolOutcome(call("c1", search), ToolEffect.ReadOnly, UnknownReason.Abandoned)
+        )
+      )
+    )
+
+  test("a late settlement never changes the terminal outcome or resumes the run"):
+    val obs = Vector(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", refund))),
+      ModelCompleted(cmd(1), None),
+      ToolFinished(cmd(2), ToolOutcome.Unknown(UnknownReason.TimedOut))
+    )
+    val finished = Machine.run(spec, obs).state
+    val t = Machine.transition(spec, finished, ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True)))
+    assertEquals(t.state.phase, finished.phase)
+    assertEquals((t.commands, t.events), (Vector.empty, Vector.empty))
+    assertEquals(t.state.transcript, finished.transcript)
+    assertEquals(t.state.unresolvedSideEffects, Vector.empty)
+    assertEquals(finished.unresolvedSideEffects.map(_.command), Vector(cmd(2)))
 
   test("after an unknown side effect, its real outcome is recorded once, without events or commands"):
     val (state, ts) = steps(

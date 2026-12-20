@@ -22,8 +22,7 @@ import sig.model.*
 
 class AgentSpecSuite extends munit.FunSuite:
 
-  private def tool(name: String) =
-    ToolSpec(ToolName(name), "d", Json.obj(), ToolEffect.ReadOnly, CancellationMode.Cooperative)
+  private def tool(name: String) = ToolSpec.readOnly(ToolName(name), "d", Json.obj())
 
   test("a spec with defaults is valid"):
     assert(AgentSpec.of().isRight)
@@ -47,6 +46,20 @@ class AgentSpecSuite extends munit.FunSuite:
       "maxAttemptsPerCall"
     )
       .foreach(field => assert(msg.contains(field), s"missing $field in: $msg"))
+
+  test("a side-effecting tool that does not halt on an unknown outcome is rejected (ADR-0015)"):
+    val unsafe = ToolSpec
+      .sideEffecting(ToolName("pay"), "d", Json.obj())
+      .copy(onUnknown = UnknownOutcomePolicy.ReportToModel)
+    assertEquals(
+      AgentSpec.of(tools = Vector(unsafe)).left.toOption,
+      Some("side-effecting tools must halt on an unknown outcome (ADR-0015): pay")
+    )
+
+  test("a read-only tool may be configured to halt on an unknown outcome"):
+    val strict =
+      ToolSpec.readOnly(ToolName("search"), "d", Json.obj()).copy(onUnknown = UnknownOutcomePolicy.Halt)
+    assert(AgentSpec.of(tools = Vector(strict)).isRight)
 
   test("tools are found by name"):
     val spec = AgentSpec.of(tools = Vector(tool("a"), tool("b"))).toOption.get

@@ -43,14 +43,10 @@ object PureMachineDemo:
     .of(
       instructions = Some("You are a support agent for ACME."),
       tools = Vector(
-        ToolSpec(lookup, "Look up an order", anyObject, ToolEffect.ReadOnly, CancellationMode.Cooperative),
-        ToolSpec(
-          refund,
-          "Refund an order",
-          anyObject,
-          ToolEffect.SideEffecting,
-          CancellationMode.Uninterruptible
-        )
+        ToolSpec.readOnly(lookup, "Look up an order", anyObject),
+        ToolSpec
+          .sideEffecting(refund, "Refund an order", anyObject)
+          .copy(cancellation = CancellationMode.Uninterruptible)
       )
     )
     .fold(sys.error, identity)

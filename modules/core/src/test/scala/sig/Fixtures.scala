@@ -26,26 +26,17 @@ object Fixtures:
   val lookup: ToolName = ToolName("lookup")
   val refund: ToolName = ToolName("refund")
 
-  private def tool(name: ToolName, effect: ToolEffect) =
-    ToolSpec(
-      name,
-      s"the $name tool",
-      Json.obj("type" -> Json.fromString("object")),
-      effect,
-      CancellationMode.Cooperative
-    )
+  private val schema = Json.obj("type" -> Json.fromString("object"))
 
-  val spec: AgentSpec = AgentSpec
-    .of(
-      instructions = Some("You are a support agent."),
-      tools = Vector(
-        tool(search, ToolEffect.ReadOnly),
-        tool(lookup, ToolEffect.ReadOnly),
-        tool(refund, ToolEffect.SideEffecting)
-      ),
-      retry = RetryPolicy(maxAttemptsPerCall = 2)
-    )
+  val searchSpec: ToolSpec = ToolSpec.readOnly(search, "the search tool", schema)
+  val lookupSpec: ToolSpec = ToolSpec.readOnly(lookup, "the lookup tool", schema)
+  val refundSpec: ToolSpec = ToolSpec.sideEffecting(refund, "the refund tool", schema)
+
+  def specWith(tools: ToolSpec*): AgentSpec = AgentSpec
+    .of(instructions = Some("You are a support agent."), tools = tools.toVector, retry = RetryPolicy(2))
     .fold(e => sys.error(e), identity)
+
+  val spec: AgentSpec = specWith(searchSpec, lookupSpec, refundSpec)
 
   val hello: Vector[Message] = Vector(Message.User("Where is order A-17?"))
 
