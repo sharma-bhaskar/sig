@@ -14,8 +14,15 @@
  * limitations under the License.
  */
 
-package sig
+package sig.model
 
-class BuildSmokeSuite extends munit.FunSuite:
-  test("the test toolchain runs"):
-    assertEquals(1 + 1, 2)
+import io.circe.derivation.Configuration
+
+/**
+ * JSON settings shared by every derived codec: sum types carry a `"type"` discriminator field.
+ *
+ * Journal JSON (observations) must stay readable and stable, so the discriminator is explicit rather than the
+ * default single-key wrapper.
+ */
+private[sig] object JsonConfig:
+  given Configuration = Configuration.default.withDiscriminator("type")

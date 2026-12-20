@@ -1,0 +1,49 @@
+/*
+ * Copyright 2026 Sig contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package sig.machine
+
+import io.circe.derivation.ConfiguredCodec
+import sig.model.*
+import sig.model.JsonConfig.given
+
+/**
+ * A public notification about a run, for UIs, tracing and tests. Produced only by the transition function.
+ *
+ * Delivery to a consumer is best effort (ADR-0016); the run's outcome is authoritative in its result, not in
+ * whether [[RunEvent.RunFinished]] was received.
+ */
+enum RunEvent derives ConfiguredCodec:
+  case RunStarted(messages: Int)
+
+  /** `step` counts model turns from 1; `attempt` counts retries within the step from 1. */
+  case ModelCallStarted(command: CommandId, step: Int, attempt: Int)
+
+  case TextDelta(command: CommandId, text: String)
+  case ToolCallReceived(command: CommandId, call: ToolCall)
+  case ModelCallCompleted(command: CommandId, usage: UsageReport)
+  case ModelCallFailed(command: CommandId, error: ModelError, willRetry: Boolean)
+
+  /** The call was not executed (unknown tool or duplicate call id); the model receives an error result. */
+  case ToolCallRejected(call: ToolCall, reason: String)
+
+  /** The machine issued `ExecuteTool`. The tool has been requested, not necessarily started. */
+  case ToolExecutionRequested(command: CommandId, call: ToolCall)
+
+  case ToolFinished(command: CommandId, call: ToolCall, outcome: ToolOutcome)
+
+  /** Emitted exactly once, by the transition that finishes the run. */
+  case RunFinished(outcome: Outcome)
