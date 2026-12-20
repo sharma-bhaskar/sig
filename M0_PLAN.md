@@ -1,0 +1,227 @@
+# M0 plan: executable execution model
+
+Status: approved 2026-12-20, with seven refinements incorporated below (marked R1–R7). Increments 0–2 in
+progress; increment 3 waits for review of the execution model.
+
+Refinements from the review:
+
+- R1. Run termination is separate from delivery of terminal events (ADR-0016).
+- R2. Fiber ownership and abandonment are validated with focused Cats Effect tests; fibers are not transferred
+  between supervisors (ADR-0004).
+- R3. Timeouts do not claim to stop uncancelable or non-cooperative tools (ADR-0005).
+- R4. Every model invocation, including retries, counts against `maxModelCalls` (ADR-0006).
+- R5. The journal preserves observed order of chunks, parallel tool completions, cancel and deadline signals
+  (ADR-0007).
+- R6. Unknown outcomes of side effects are explicit and never repeated automatically (ADR-0015).
+- R7. Cancellation, deadlines and finalization cannot deadlock on a full event channel (ADR-0016).
+
+## Goal
+
+Prove, with running code and tests, that an agent run can be a pure state machine driven by an effectful
+interpreter that enforces budgets, owns its resources, handles cancellation honestly and replays offline
+without repeating side effects.
+
+## In scope
+
+Scala 3, Cats Effect 3, FS2, Circe; the pure machine; live and replay interpreters; a scripted LLM provider;
+typed tool invocation with hand-written JSON schemas; budgets; the typed `RunEvent` stream; cancellation and
+finalization; in-memory journals; MUnit, munit-cats-effect and ScalaCheck tests.
+
+## Out of scope
+
+Real LLM providers, HTTP, schema derivation, structured final output, persistence, MCP, OpenTelemetry,
+distribution, API polish, published artifacts.
+
+## Principles for M0
+
+- Working execution model over API polish. All packages are `sig.internal` or marked experimental; nothing is
+  frozen.
+- Each increment is merged only with its tests green, and each can be demoed alone.
+- When an increment shows a design in ARCHITECTURE.md is wrong, update the document and the ADR in the same
+  change.
+
+## Increments
+
+Each increment lists What, Why, How, Why not, and its acceptance tests.
+
+### 0. Build skeleton (0.5 day)
+
+- **What:** sbt build, modules `sig-core` and `sig-testkit`, Scala 3.3 LTS, Circe, MUnit, ScalaCheck,
+  scalafmt, GitHub Actions CI. Cats Effect, FS2 and munit-cats-effect are added in increment 5, when the first
+  effectful code arrives, so the pure machine provably does not depend on them.
+- **Why:** every later increment needs CI to be meaningful.
+- **How:** sbt-typelevel defaults, MiMa disabled until 0.1.0, `-Werror` with unused warnings.
+- **Why not Mill or scala-cli:** sbt-typelevel gives CI, headers and publishing settings ready-made (ADR-0001).
+- **Accept when:** CI runs `compile`, `test`, `scalafmtCheckAll` on a placeholder test.
+
+### 1. Core data model (2 days)
+
+- **What:** `Message`, `ToolCall`, `ToolOutcome` (`Succeeded`, `Failed`, `Unknown(reason)`), `ToolSpec` (with
+  `ToolEffect` and `CancellationMode`), `Usage`, `LedgerEntry`, `Budget` (with `maxModelCalls`), `RetryPolicy`,
+  `AgentSpec`, `Observation` (streaming chunks as separate observations, R5), `Command` (including `Abort`),
+  `RunEvent`, `RunState`, `Phase`, `Outcome`, `StopReason`, ids.
+- **Why:** the vocabularies of ADR-0003 must exist and serialize before anything can be journalled.
+- **How:** Scala 3 enums and case classes; opaque types for ids; Circe codecs for `Observation`, `Command` and
+  `RunEvent`.
+- **Why not generic codecs everywhere:** only journal types need stable JSON; others stay unencoded for now.
+- **Accept when:** ScalaCheck generators exist for every journal type; encode then decode is identity for 1,000
+  generated values each.
+
+### 2. Pure transition: happy paths (2 days)
+
+- **What:** `transition` for start, streamed chunks, final text reply, tool-call reply, tool results, next
+  step, model failure with retry, deadline, cancel, protocol violations, and unknown tool outcomes (R6).
+- **Why:** the core of the design; if this is awkward, the design is wrong and it is cheap to change now.
+- **How:** total function returning `Transition(state, commands, events)`; protocol violations become
+  `Failed(ProtocolViolation)`.
+- **Why not start with the interpreter:** effects would hide whether the machine alone is coherent.
+- **Accept when:** example tests cover each phase transition in ARCHITECTURE.md section 3.1, including retries
+  and the invalid transitions (wrong phase, unknown command id, duplicate start); properties over arbitrary
+  observation sequences: never throws; terminal state is absorbing; exactly one `RunFinished`; each tool call id is
+  executed at most once (R6); command ids are unique; an `Unknown` outcome of a side-effecting tool stops the
+  run and is never followed by another `ExecuteTool` (R6); the same sequence always yields the same trace.
+
+### 3. Budgets in the machine (2 days)
+
+- **What:** `maxSteps`, `maxToolCalls`, `maxTotalTokens` with the estimate, observed and enforced semantics of
+  ADR-0006; usage ledger marking `Observed` versus `Estimated`.
+- **Why:** budgets are a headline guarantee and must be enforced where they can be tested purely.
+- **How:** checks before emitting `CallModel` and `ExecuteTool`; `StopReason.BudgetExhausted(limit, ledger)`;
+  a characters-per-token estimator injected through observations.
+- **Why not enforce in the interpreter:** that would make the guarantee depend on effect ordering.
+- **Accept when:** properties over generated scripts: model calls, counting every retry, never exceed
+  `maxModelCalls` (R4); executed tools never
+  exceed `maxToolCalls`; no `CallModel` is issued when observed usage plus the next estimate exceeds
+  `maxTotalTokens`; every stop names the limit that triggered it.
+
+### 4. Tool policies and approval in the machine (1.5 days)
+
+- **What:** `Auto`, `RequireApproval`, `Deny`, `HaltOnDenial`; `RequestApproval` command; approval observations;
+  synthetic "denied" tool results.
+- **Why:** "a denied tool never runs" must be a property of a pure function.
+- **How:** classification of each requested call against its tool's policy; mixed batches (some auto, some
+  approval) wait until all decisions arrive.
+- **Why not approve in the interpreter:** the decision would not be in the journal, so replay could not check it.
+- **Accept when:** property: no `ExecuteTool` for a denied or unapproved call, for any script and any approval
+  sequence; example: the corrected refund scenario in ARCHITECTURE.md section 11 passes at machine level.
+
+### 5. Typed tools and the scripted provider (2 days)
+
+- **What:** `ChatModel[F]` SPI (stream of chunks); `ScriptedModel` in `sig-testkit`; `Tool[F, In, Out]` with a
+  Circe `Decoder[In]`, `Encoder[Out]`, hand-written JSON schema, policy and `CancellationMode`.
+- **Why:** the interpreter needs both sides to exist; typed decoding is the first defence against untrusted
+  model output.
+- **How:** the scripted model emits chunks, can delay chunks under `TestControl`, fails on unexpected calls, and
+  exposes `assertExhausted`. Decode failure yields a tool error result returned to the model.
+- **Why not schema derivation now:** deferred to ADR-0011's investigation; hand-written schemas are enough to
+  exercise the path.
+- **Accept when:** a malformed tool argument never reaches the tool body and becomes an error result; the
+  scripted model rejects calls beyond its script.
+
+### 6. Live interpreter, sequential (2.5 days)
+
+- **What:** the interpreter loop: command, effect, observation, journal append, transition, publish; the
+  `RunEvent` stream with text deltas; `runToEnd` returning `RunResult` (outcome, transcript, ledger, events,
+  journal).
+- **Why:** first end-to-end run.
+- **How:** FS2 stream with a bounded channel; a stream-scoped `Supervisor`; all observations timestamped from
+  `Clock[F]`.
+- **Why not a while-loop over `IO`:** the stream scope is the resource owner (ADR-0004).
+- **Accept when:** a scripted three-step run with two tools produces the expected events and outcome; property:
+  the live trace equals `Machine.run` over the recorded journal; `RunHandle.result` completes on every exit path
+  (success, failure, cancellation, consumer gone) (R1); a consumer that takes 3 events cancels the run and
+  `result` reports `Cancelled(ConsumerGone)` although no such event was delivered (R1).
+
+### 7. Parallel tools and timeouts (2 days)
+
+- **What:** parallel execution of a batch of tool calls bounded by `maxConcurrentTools`; per-tool timeouts.
+- **Why:** parallel tool calls are common; concurrency is where ownership bugs appear.
+- **How:** `parTraverseN` under the run supervisor; completion order recorded as observed.
+- **Why not unbounded parallelism:** tools hit external rate limits and resources.
+- **Accept when:** under `TestControl` with randomized tool durations, concurrent executions never exceed the
+  limit (measured with a `Ref` counter); the journal records completions in the order the sequencer accepted
+  them (R5); a tool past its timeout yields `Unknown(TimedOut)`, and a test shows that an uncancelable tool body
+  keeps running after the timeout and settles later (R3).
+
+### 8. Deadline, cancellation and finalization (3 days)
+
+- **What:** run deadline; consumer-side cancellation; `cancelGrace`; `Cooperative` and `Uninterruptible` modes;
+  `ToolAbandoned`; the background supervisor in `SigRuntime`.
+- **Why:** the guarantees of ADR-0005 are the product; they need adversarial tests.
+- **How:** deadline timer feeding `DeadlineReached`; on cancel, cancel tools and the model stream in parallel,
+  race each against `cancelGrace`, transfer survivors.
+- **Why not await all tools:** a hung tool would hang cancellation (ADR-0005).
+- **First task (R2):** focused learning tests of Cats Effect semantics, before any interpreter code relies on
+  them: supervisor release cancels children and waits for them; `fiber.cancel` and `timeout` wait for an
+  uncancelable region; a fiber started in a long-lived supervisor survives release of the scope holding its handle;
+  `IO.blocking` is not interrupted, `IO.interruptible` is.
+- **Accept when** (all under `TestControl`, finalizers tracked with a `Ref`):
+  - cancelling mid-model-stream finalizes the stream and yields `Cancelled`;
+  - a cooperative tool is cancelled and its finalizer runs;
+  - a tool blocking in an uncancelable region is reported `Unknown(Abandoned)` after `cancelGrace`, the run ends,
+    and its later completion is recorded as a late settlement (R2, R3);
+  - an `Uninterruptible` tool is awaited and is not started after cancel;
+  - a consumer that stops pulling (`take(3)`) cancels the run;
+  - the deadline yields `Stopped(BudgetExhausted(WallTime))`;
+  - no fiber outlives the run except reported abandoned tools, which remain owned by the runtime supervisor (R2);
+  - a consumer that never pulls, with a full event channel, does not prevent the deadline from finishing the run
+    within deadline + `cancelGrace`, and `result` completes (R7);
+  - a cancel signal sent while the input queue is full is still accepted (R7).
+
+### 9. Journal and replay (3 days)
+
+- **What:** the journal (header plus observations), Circe round-trip, `ReplayInterpreter`, `ReplayDivergence`.
+- **Why:** offline determinism is a headline guarantee and the base for durability later (ADR-0007).
+- **How:** replay pops the next observation for each command and checks its `CommandId` and command hash; tools
+  and model in replay are stubs that fail if invoked.
+- **Why not compare only final outcomes:** event-level equality catches ordering bugs that outcome equality hides.
+- **Accept when:**
+  - property: for generated scripts with random tool latencies and approval decisions, replaying the recorded
+    journal yields identical events and outcome;
+  - property: no model call, tool body, approval or real clock read happens during replay;
+  - a journal serialized to JSON and read back replays identically;
+  - a journal with interleaved chunks, tool completions and a cancel signal replays in exactly that order (R5);
+  - an `Unknown` tool outcome replays as unknown and the tool body is not invoked (R6);
+  - changing the agent (removing a tool, changing a policy) makes replay fail with `ReplayDivergence` at the
+    first differing command.
+
+### 10. Demo and retrospective (1.5 days)
+
+- **What:** a runnable example (support agent with a read tool, a write tool needing approval, a budget and a
+  cancellation), plus a written retrospective.
+- **Why:** the review needs to see the model working and know what changed in the design.
+- **How:** `sig-examples` module, not published; ARCHITECTURE.md and ADRs updated with what M0 taught.
+- **Accept when:** the example runs from `sbt` with no network; the retrospective lists every deviation from
+  this plan and every open question for M1.
+
+## M0 exit criteria
+
+1. All increment acceptance tests pass in CI, with no network access.
+2. Property tests run with at least 1,000 cases for machine properties and 200 for interpreter properties.
+3. ARCHITECTURE.md and the ADRs match the code, with changes explained.
+4. The review agrees the execution model is fit to build M1 on, or names what must change.
+
+## Estimate
+
+About 22 working days, roughly 4 weeks for two engineers with review time; increments 2 to 4 and 5 can
+proceed in parallel after increment 1. This is longer than the 2 weeks in the first proposal because M0 now
+includes replay, cancellation and budgets as working code rather than a spike.
+
+## Risks in M0
+
+- **The machine grows too many phases.** Mitigation: if `transition` exceeds roughly 400 lines, split by phase
+  into separate functions before adding features.
+- **TestControl tests become brittle.** Mitigation: assert on events and recorded `Ref` state, not on exact
+  virtual times, except for deadline tests.
+- **Uncancelable tool tests are hard to make deterministic.** Mitigation: simulate with `IO.uncancelable` plus
+  `IO.sleep` under `TestControl`; one real `IO.blocking` test runs outside `TestControl` with a generous timeout.
+- **Replay equality fails on incidental fields.** Mitigation: keep timestamps and ids inside observations so they
+  are replayed, not regenerated.
+
+## Questions for the review
+
+1. Is `Cooperative` versus `Uninterruptible` the right tool cancellation model, and is 5 s a sensible default
+   `cancelGrace`?
+2. Should a denied tool return a synthetic result to the model by default (proposed), or stop the run?
+3. Is end-to-end backpressure from the event consumer to the model stream the right default?
+4. Scala 3.3 LTS or the latest Scala 3 for M0?

@@ -1,0 +1,8 @@
+target/
+.bsp/
+.bloop/
+.metals/
+.idea/
+.vscode/
+project/project/
+.DS_Store
