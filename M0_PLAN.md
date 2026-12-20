@@ -25,7 +25,9 @@ Refinements from the review:
 | Review fixes | Done | Review fixes: unambiguous replies, frozen outcomes, preserved uncertainty |
 | 3. Budgets | Done | Increment 3: execution budgets in the machine |
 | 4. Policies and approval | Done | Increment 4: tool policies and approval in the machine |
-| 5–10 | Not started | |
+| 5. Typed tools and scripted provider | Done | Increment 5: provider SPI, typed tools and the scripted model |
+| 6. Sequential interpreter | In progress | |
+| 7–10 | Not started | |
 
 Deviations so far, each reflected in ARCHITECTURE.md:
 
@@ -45,6 +47,9 @@ Deviations so far, each reflected in ARCHITECTURE.md:
   rather than a `HaltOnDenial` policy value; decisions carry the exact call and are applied only on an exact
   match; duplicate, stale and unexpected decisions are ignored with an event instead of failing the run; a
   denied call is answered with a new `ToolResultContent.Denied`.
+- Increment 5: a separate `sig-runtime` module holds the SPI and the interpreter, so `sig-core` stays free of
+  Cats Effect; `sig-testkit` is created now and also holds the runtime's end-to-end tests. `Tool.prepare` splits
+  validation from execution. Unexpected exceptions from side-effecting tools are `Unknown(FailedDuringExecution)`.
 - `RunState` tracks `unknownOutcomes` and `lateSettlements` (instead of only post-finish settlements), because an
   unknown outcome can settle while the run is still going.
 

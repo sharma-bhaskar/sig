@@ -258,9 +258,27 @@ The journal header records the machine version and an agent-spec hash.
 
 ## 9. Modules
 
-Today: `sig-core` (packages `sig.model` and `sig.machine`) and `sig-examples` (unpublished). `sig-testkit`
-arrives with the scripted model in increment 5; until then generators live in the core test sources. The pure
-machine depends only on Circe (for journal and event codecs); Cats Effect and FS2 arrive with the interpreter.
+| Module | Contents | Depends on |
+|---|---|---|
+| `sig-core` | `sig.model`, `sig.machine`: the data model and the pure machine | Circe only |
+| `sig-runtime` | `sig.runtime`: the provider SPI (`ChatModel[F]`), typed tools (`Tool[F, In, Out]`), and from increment 6 the interpreter | core, Cats Effect, FS2 |
+| `sig-testkit` | `sig.testkit`: `ScriptedModel` and other offline test support; its test sources hold the runtime's end-to-end tests | runtime |
+| `sig-examples` | Runnable examples, unpublished | all |
+
+The pure machine never depends on Cats Effect, so it stays usable and testable on its own.
+
+**Provider SPI (increment 5).** `ChatModel[F].stream(ModelCall)` returns `Stream[F, ModelStreamEvent]`: chunks, then
+one `Completed(usage)`. The call acquires what it needs inside the stream, so cancelling or dropping the stream
+releases it; long-lived resources belong to whoever built the model, as a `Resource`. Known failures are
+`ModelCallException(ModelError)`; other exceptions are non-retryable failures; a stream that ends without
+`Completed` is a retryable truncation. Providers never retry: retries are the machine's, and count against the
+budget. `ModelObservations.of` maps one `CallModel` to its observations.
+
+**Typed tools (increment 5).** `Tool[F, In, Out]` = `ToolSpec` + `Decoder[In]` + semantic validation +
+`Encoder[Out]` + body. `prepare(arguments)` decodes and validates without running anything: `Left` is an error
+result for the model, `Right` the body, ready to run. The split lets the interpreter tell a requested tool from a
+started one. Outcomes: a value is `Succeeded`; `ToolError` is a known, effect-free `Failed`; any other exception is
+`Failed` for a read-only tool and `Unknown(FailedDuringExecution)` for a side-effecting one (ADR-0015).
 
 ## 10. Security
 

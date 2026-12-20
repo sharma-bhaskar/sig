@@ -25,11 +25,14 @@ ThisBuild / githubWorkflowAddedJobs ~= (_.map { job =>
 })
 
 val circeVersion = "0.14.15"
+val catsEffectVersion = "3.7.1"
+val fs2Version = "3.16.0"
+val munitCatsEffectVersion = "2.2.1"
 val munitVersion = "1.3.7"
 val munitScalaCheckVersion = "1.3.1"
 val scalaCheckVersion = "1.19.0"
 
-lazy val root = tlCrossRootProject.aggregate(core, examples)
+lazy val root = tlCrossRootProject.aggregate(core, runtime, testkit, examples)
 
 lazy val core = project
   .in(file("modules/core"))
@@ -44,10 +47,41 @@ lazy val core = project
     )
   )
 
+// The effectful layer: the provider and tool SPI, and the interpreter that drives the pure machine.
+lazy val runtime = project
+  .in(file("modules/runtime"))
+  .dependsOn(core)
+  .settings(
+    name := "sig-runtime",
+    libraryDependencies ++= Seq(
+      "org.typelevel" %% "cats-effect" % catsEffectVersion,
+      "co.fs2" %% "fs2-core" % fs2Version,
+      "io.circe" %% "circe-parser" % circeVersion % Test,
+      "org.scalameta" %% "munit" % munitVersion % Test,
+      "org.typelevel" %% "munit-cats-effect" % munitCatsEffectVersion % Test,
+      "org.typelevel" %% "cats-effect-testkit" % catsEffectVersion % Test
+    )
+  )
+
+// Offline test support for users of Sig (scripted model, scripted approver). Its own tests are also the
+// end-to-end tests of the runtime, which avoids a runtime <-> testkit test-dependency cycle.
+lazy val testkit = project
+  .in(file("modules/testkit"))
+  .dependsOn(runtime)
+  .settings(
+    name := "sig-testkit",
+    libraryDependencies ++= Seq(
+      "io.circe" %% "circe-parser" % circeVersion % Test,
+      "org.scalameta" %% "munit" % munitVersion % Test,
+      "org.typelevel" %% "munit-cats-effect" % munitCatsEffectVersion % Test,
+      "org.typelevel" %% "cats-effect-testkit" % catsEffectVersion % Test
+    )
+  )
+
 lazy val examples = project
   .in(file("modules/examples"))
   .enablePlugins(NoPublishPlugin)
-  .dependsOn(core)
+  .dependsOn(core, runtime, testkit)
   .settings(
     name := "sig-examples",
     libraryDependencies += "io.circe" %% "circe-parser" % circeVersion
