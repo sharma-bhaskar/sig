@@ -32,8 +32,11 @@ enum BatchEntry:
   /** Waiting for the approver to answer `RequestApproval(command, call)`. Nothing has been executed. */
   case AwaitingApproval(command: CommandId, call: ToolCall)
 
-  /** Sent for execution with `ExecuteTool(command, call)`. */
-  case Executing(command: CommandId, call: ToolCall)
+  /**
+   * Sent for execution with `ExecuteTool(command, call)`. `started` becomes true when the interpreter
+   * confirms, with `ToolStarted`, that the body is about to run. Until then nothing has run.
+   */
+  case Executing(command: CommandId, call: ToolCall, started: Boolean)
 
   /** Answered: a result, an error, a denial, or an unknown outcome. */
   case Answered(call: ToolCall, content: ToolResultContent)
@@ -43,7 +46,9 @@ enum BatchEntry:
 /** Work that was still in flight when the run finished, and was aborted. */
 enum InFlight:
   case ModelCall(command: CommandId)
-  case ToolExecution(command: CommandId, call: ToolCall)
+
+  /** `started` false: the body never ran, so aborting it leaves nothing unknown. */
+  case ToolExecution(command: CommandId, call: ToolCall, started: Boolean)
 
   /** An approval request still waiting for a decision. Aborting it executes nothing. */
   case Approval(command: CommandId, call: ToolCall)

@@ -74,6 +74,18 @@ object Machine:
       case (p: Phase.AwaitingModel, Observation.ModelFailed(cmd, error)) if cmd == p.command =>
         modelFailed(spec, state, p, error)
 
+      case (p: Phase.AwaitingTools, Observation.ToolStarted(cmd)) if notYetStarted(p, cmd).isDefined =>
+        val call = notYetStarted(p, cmd).get
+        val batch = p.batch.map {
+          case BatchEntry.Executing(`cmd`, c, false) => BatchEntry.Executing(cmd, c, started = true)
+          case e => e
+        }
+        Transition(
+          state.copy(phase = Phase.AwaitingTools(batch)),
+          Vector.empty,
+          Vector(RunEvent.ToolExecutionStarted(cmd, call))
+        )
+
       case (p: Phase.AwaitingTools, Observation.ToolFinished(cmd, outcome)) if executing(p, cmd).isDefined =>
         toolFinished(spec, state, p, cmd, executing(p, cmd).get, outcome)
 
@@ -147,7 +159,7 @@ object Machine:
       Transition(
         next,
         Vector(Command.CallModel(id, request, attempt, cap)),
-        Vector(RunEvent.ModelCallStarted(id, step, attempt))
+        Vector(RunEvent.ModelCallRequested(id, step, attempt))
       )
 
   private def exhausted(spec: AgentSpec, state: RunState, limit: BudgetLimit): Transition =
@@ -295,7 +307,7 @@ object Machine:
           case Some(ToolPolicy.Auto) =>
             (
               s.copy(nextCommandId = s.nextCommandId + 1, toolCalls = s.toolCalls + 1),
-              batch :+ BatchEntry.Executing(id, call),
+              batch :+ BatchEntry.Executing(id, call, started = false),
               cmds :+ Command.ExecuteTool(id, call),
               evs :+ RunEvent.ToolExecutionRequested(id, call)
             )
@@ -328,7 +340,7 @@ object Machine:
           case ApprovalDecision.Approved =>
             val id = CommandId(recorded.nextCommandId)
             val batch = p.batch.map {
-              case BatchEntry.AwaitingApproval(`cmd`, c) => BatchEntry.Executing(id, c)
+              case BatchEntry.AwaitingApproval(`cmd`, c) => BatchEntry.Executing(id, c, started = false)
               case e => e
             }
             Transition(
@@ -406,7 +418,7 @@ object Machine:
               state.unknownOutcomes :+ UnknownOutcome(cmd, call, effect, reason)
             )
         val batch = p.batch.map {
-          case BatchEntry.Executing(`cmd`, c) => BatchEntry.Answered(c, content)
+          case BatchEntry.Executing(`cmd`, c, _) => BatchEntry.Answered(c, content)
           case e => e
         }
         val recorded = state.copy(phase = Phase.AwaitingTools(batch), unknownOutcomes = unknowns)
@@ -429,8 +441,9 @@ object Machine:
    * Enters `Finished`, aborting exactly `inFlight`. The only place `RunFinished` is emitted.
    *
    * Callers that have just answered the work they were waiting for pass only what is still outstanding, so
-   * completed work is never aborted. An aborted model call gets an `Estimated` ledger entry. Every aborted
-   * tool becomes an unknown outcome: Sig cannot say whether its effect happened (ADR-0015).
+   * completed work is never aborted. An aborted model call gets an `Estimated` ledger entry. An aborted tool
+   * that had started becomes an unknown outcome: Sig cannot say whether its effect happened (ADR-0015). One
+   * that never started is not unknown: its body never ran.
    */
   private def finish(
       spec: AgentSpec,
@@ -442,7 +455,7 @@ object Machine:
       case p: Phase.AwaitingModel if inFlight.contains(InFlight.ModelCall(p.command)) =>
         Vector(LedgerEntry(p.command, estimate(p)))
       case _ => Vector.empty
-    val abortedTools = inFlight.collect { case InFlight.ToolExecution(cmd, call) =>
+    val abortedTools = inFlight.collect { case InFlight.ToolExecution(cmd, call, true) =>
       UnknownOutcome(cmd, call, effectOf(spec, call), UnknownReason.AbortedInFlight)
     }
     val next = state.copy(
@@ -486,13 +499,16 @@ object Machine:
     case Phase.AwaitingModel(cmd, _, _, _) => Vector(InFlight.ModelCall(cmd))
     case Phase.AwaitingTools(batch) =>
       batch.collect {
-        case BatchEntry.Executing(cmd, call) => InFlight.ToolExecution(cmd, call)
+        case BatchEntry.Executing(cmd, call, started) => InFlight.ToolExecution(cmd, call, started)
         case BatchEntry.AwaitingApproval(cmd, call) => InFlight.Approval(cmd, call)
       }
     case _ => Vector.empty
 
+  private def notYetStarted(p: Phase.AwaitingTools, cmd: CommandId): Option[ToolCall] =
+    p.batch.collectFirst { case BatchEntry.Executing(`cmd`, call, false) => call }
+
   private def executing(p: Phase.AwaitingTools, cmd: CommandId): Option[ToolCall] =
-    p.batch.collectFirst { case BatchEntry.Executing(`cmd`, call) => call }
+    p.batch.collectFirst { case BatchEntry.Executing(`cmd`, call, _) => call }
 
   private def prependEvent(event: RunEvent, t: Transition): Transition = t.copy(events = event +: t.events)
 

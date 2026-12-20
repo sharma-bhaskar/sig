@@ -59,6 +59,17 @@ enum Observation derives ConfiguredCodec:
 
   case ModelFailed(command: CommandId, error: ModelError)
 
+  /**
+   * The interpreter is about to run the body of `ExecuteTool(command)`. Journalled before the body starts, so
+   * a cancel observed first means the body never ran. An interpreter must not run a body whose start the
+   * machine did not accept (ARCHITECTURE.md section 4.4).
+   */
+  case ToolStarted(command: CommandId)
+
+  /**
+   * The tool's outcome. Valid for a started tool, and for one that never started because its arguments failed
+   * validation (then the outcome is `Failed`).
+   */
   case ToolFinished(command: CommandId, outcome: ToolOutcome)
 
   /**

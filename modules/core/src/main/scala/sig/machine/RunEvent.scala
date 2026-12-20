@@ -29,8 +29,8 @@ import sig.model.JsonConfig.given
 enum RunEvent derives ConfiguredCodec:
   case RunStarted(messages: Int)
 
-  /** `step` counts model turns from 1; `attempt` counts retries within the step from 1. */
-  case ModelCallStarted(command: CommandId, step: Int, attempt: Int)
+  /** The machine issued `CallModel`. `step` counts model turns from 1; `attempt` counts retries from 1. */
+  case ModelCallRequested(command: CommandId, step: Int, attempt: Int)
 
   case TextDelta(command: CommandId, text: String)
   case ToolCallReceived(command: CommandId, call: ToolCall)
@@ -65,6 +65,9 @@ enum RunEvent derives ConfiguredCodec:
 
   /** The machine issued `ExecuteTool`. The tool has been requested, not necessarily started. */
   case ToolExecutionRequested(command: CommandId, call: ToolCall)
+
+  /** The interpreter confirmed that the tool's body is starting: from here, its effect may happen. */
+  case ToolExecutionStarted(command: CommandId, call: ToolCall)
 
   case ToolFinished(command: CommandId, call: ToolCall, outcome: ToolOutcome)
 

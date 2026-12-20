@@ -63,6 +63,7 @@ object PureMachineDemo:
     ModelChunkReceived(CommandId(1), ModelChunk.ToolCallChunk(lookupCall)),
     ModelChunkReceived(CommandId(1), ModelChunk.ToolCallChunk(refundCall)),
     ModelCompleted(CommandId(1), Some(Usage(inputTokens = 412, outputTokens = 61))),
+    ToolStarted(CommandId(2)),
     ToolFinished(CommandId(2), ToolOutcome.Succeeded(Json.obj("status" -> "delivered".asJson))),
     // A decision about different arguments authorizes nothing; then the exact call is approved.
     ApprovalDecided(
@@ -71,6 +72,7 @@ object PureMachineDemo:
       ApprovalDecision.Approved
     ),
     ApprovalDecided(CommandId(3), refundCall, ApprovalDecision.Approved),
+    ToolStarted(CommandId(4)),
     ToolFinished(CommandId(4), ToolOutcome.Unknown(UnknownReason.TimedOut)),
     ToolFinished(CommandId(4), ToolOutcome.Succeeded(Json.obj("refundId" -> "R-9001".asJson)))
   )

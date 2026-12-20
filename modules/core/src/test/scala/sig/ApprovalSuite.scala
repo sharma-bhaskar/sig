@@ -101,8 +101,10 @@ class ApprovalSuite extends FunSuite:
   test("with the halt policy, an approver's denial stops the run and aborts the rest of the batch"):
     val trace = Machine.run(
       halting,
-      ask(call("c1", search), refundCall, call("c3", refund)) :+
+      ask(call("c1", search), refundCall, call("c3", refund)) ++ Vector(
+        ToolStarted(cmd(2)),
         ApprovalDecided(cmd(3), refundCall, ApprovalDecision.Denied("no"))
+      )
     )
     assertEquals(trace.state.outcome, Some(Outcome.Stopped(StopReason.ToolDenied(refundCall, "no"))))
     // The search was executing (its outcome is now unknown); the other refund was only awaiting approval.

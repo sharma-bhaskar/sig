@@ -26,7 +26,7 @@ Refinements from the review:
 | 3. Budgets | Done | Increment 3: execution budgets in the machine |
 | 4. Policies and approval | Done | Increment 4: tool policies and approval in the machine |
 | 5. Typed tools and scripted provider | Done | Increment 5: provider SPI, typed tools and the scripted model |
-| 6. Sequential interpreter | In progress | |
+| 6. Sequential interpreter | Done, awaiting review | Increment 6: sequential Cats Effect interpreter |
 | 7–10 | Not started | |
 
 Deviations so far, each reflected in ARCHITECTURE.md:
@@ -50,6 +50,12 @@ Deviations so far, each reflected in ARCHITECTURE.md:
 - Increment 5: a separate `sig-runtime` module holds the SPI and the interpreter, so `sig-core` stays free of
   Cats Effect; `sig-testkit` is created now and also holds the runtime's end-to-end tests. `Tool.prepare` splits
   validation from execution. Unexpected exceptions from side-effecting tools are `Unknown(FailedDuringExecution)`.
+- Increment 6: a `ToolStarted` observation and start handshake distinguish requested from started tools; a
+  requested tool aborted before it started is not an unknown outcome. `ModelCallStarted` was renamed
+  `ModelCallRequested`. `Abort` is carried out by the run's teardown rather than per command, because it is only
+  issued when the run finishes. Tools run in the runtime supervisor already, but teardown waits for a cancelled
+  tool without a bound until increment 8. Interpreter failures fail `result` with `InterpreterFailure` instead of
+  inventing an outcome. Approver failures are denials.
 - `RunState` tracks `unknownOutcomes` and `lateSettlements` (instead of only post-finish settlements), because an
   unknown outcome can settle while the run is still going.
 

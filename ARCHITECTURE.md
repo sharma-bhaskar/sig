@@ -97,6 +97,7 @@ AwaitingTools(batch: Executing | AwaitingApproval | Answered, in call order)
   ├─ ApprovalDecided(a, exact call, Approved) ► entry Executing + ExecuteTool
   ├─ ApprovalDecided(a, exact call, Denied) ─► Denied result; or, with halt policy,
   │                                           Finished(Stopped(ToolDenied)) + Abort(other pending)
+  ├─ ToolStarted(cmd), requested tool ─────► marked started + ToolExecutionStarted (the body may now run)
   ├─ ToolFinished(cmd, Succeeded | Failed) ─► record result
   ├─ ToolFinished(cmd, Unknown), report ───► structured OutcomeUnknown result; continue
   ├─ ToolFinished(cmd, Unknown), halt ─────► Finished(Stopped(UnknownToolOutcome)) + Abort(other pending)
@@ -116,57 +117,106 @@ Finished(outcome, aborted)
 ```
 
 "If budgets allow": otherwise `Finished(Stopped(BudgetExhausted(ModelCalls | TotalTokens)))` with nothing in
-flight. In-flight work aborted at the finish is model calls, tool executions (each becomes
-`Unknown(AbortedInFlight)`) and approval requests (nothing ran, so nothing is unknown).
+flight. In-flight work aborted at the finish is model calls, tool executions and approval requests. Only a tool whose
+start the machine accepted becomes `Unknown(AbortedInFlight)`; a requested tool that never started, and an
+approval request, ran nothing and leave nothing unknown.
 
-## 4. Effectful interpreter (design, increments 5–8)
+## 4. Effectful interpreter (increment 6: sequential, implemented)
 
-The interpreter performs commands and turns results into observations. Two ship in M0:
+The interpreter performs the machine's commands and feeds their results back as observations. M0 ships the
+**live interpreter** (`sig.runtime.Interpreter`, used through `SigRuntime`); the **replay interpreter**, which feeds
+recorded observations and checks commands against them, is increment 9.
 
-- **LiveInterpreter** calls the `ChatModel`, runs tools, asks the `Approver`, runs the deadline timer.
-- **ReplayInterpreter** performs nothing: it feeds recorded observations and checks each command against the
-  recording (section 8).
+```text
+                    ┌────────────────────── control path (Deferred) ──────────────────────┐
+  cancel() ─────────┤  first of: Cancel(source) | Deadline | Crash(error)                  │
+  deadline timer ───┤                                                                     ▼
+  worker errors ────┘                                               ┌──────────────────────────────┐
+                                                                    │ Sequencer (one fiber)        │
+  model fiber ── chunks, completion ──┐                             │  owns RunState               │
+  tool worker ── ToolStarted request, ├─► bounded input queue ─────►│  journal → transition →      │
+                 ToolFinished          │                            │  dispatch → publish          │
+  approval worker ── ApprovalDecided ─┘                             └──────┬──────────────┬────────┘
+                                                        commands           │              │ events
+        CallModel → model fiber · ExecuteTool → tool queue ·  ◄────────────┘              ▼
+        RequestApproval → approval queue · Abort → teardown              bounded event channel → consumer
+```
 
 ### 4.1 The sequencer defines observed order
 
-All observation sources (the model-stream fiber, tool fibers, approval fibers, the deadline timer, cancel
-requests) send observations to **one sequencer**. The sequencer assigns each a sequence number, appends it to
-the journal, and only then applies `transition`. "Observed order" is defined as the order the sequencer accepts
-observations; the journal and the machine see exactly that order.
+One fiber, the sequencer, is the only code that calls `Machine.transition` and the only holder of `RunState`
+(single ownership by construction: the state is a local of its loop, not a shared `Ref`). For each input it:
+assigns the next sequence number and journals the observation; applies the transition; dispatches the commands;
+publishes the events. "Observed order" is the order the sequencer accepts inputs; the journal, the machine and
+the event stream all see exactly that order. Each streaming chunk is its own observation.
 
-This preserves, in one total order: each streaming chunk (chunks are individual observations, not one bundled
-reply), parallel tool completions, and cancellation or deadline signals relative to both.
+Workers never touch the state. They send observations through a bounded input queue:
+
+| Worker | Performs | Reports |
+|---|---|---|
+| Model fiber (one per `CallModel`) | `ChatModel.stream` via `ModelObservations` | chunks, then `ModelCompleted` or `ModelFailed` |
+| Tool worker | `ExecuteTool`, one at a time in command order (parallel tools are increment 7) | a start request, then `ToolFinished` |
+| Approval worker | `RequestApproval`, one at a time | `ApprovalDecided` with the requested call attached |
+| Deadline timer | sleeps for `budget.deadline` | the control path |
+
+Correlation: every observation names the command it answers; the machine rejects anything that does not match
+an outstanding command (section 3.1), and approval decisions carry the exact requested call.
 
 ### 4.2 Run termination is separate from event delivery
 
-A run's outcome is decided by the machine and stored in the run's handle and journal. Delivering events to a
-consumer is best effort and may stop at any point; a consumer that disconnects cannot receive the cancellation
-event its own disconnect caused.
+A run's outcome is decided by the machine and stored in its `RunResult` (trace and journal). Delivering events
+to a consumer is best effort (ADR-0016).
 
 ```scala
-// illustrative
-def start(input): Resource[F, RunHandle[F]]
+final class SigRuntime[F[_]]:
+  def start(agent: Agent[F], input: Vector[Message]): Resource[F, RunHandle[F]]
+  def run(agent: Agent[F], input: Vector[Message]): Stream[F, RunEvent]   // closing it cancels the run
+  def runToEnd(agent: Agent[F], input: Vector[Message]): F[RunResult]
 trait RunHandle[F[_]]:
-  def events: Stream[F, RunEvent]   // a subscription; may end early
-  def result: F[RunResult]          // outcome, transcript, ledger, journal: always completed
-def run(input): Stream[F, RunEvent] = Stream.resource(start(input)).flatMap(_.events)
+  def events: Stream[F, RunEvent]   // one consumer; may end early
+  def result: F[RunResult]          // completes on every exit path
+  def cancel: F[Unit]
 ```
 
-With `run`, closing the stream closes the handle, which cancels the run; the outcome `Cancelled(ConsumerGone)`
-is recorded in the journal and `result`, but no event reaches the departed consumer.
+Releasing the handle while the run is active signals `Cancelled(ConsumerGone)` and waits for the run to finish;
+the outcome is recorded although no event reaches the departed consumer.
 
 ### 4.3 No deadlock on a full event channel
 
-The event channel is bounded, so a slow consumer backpressures the run. Termination must never depend on that
-channel having space:
+Both buffers are bounded (`RuntimeConfig`: events 256, inputs 64). A slow consumer backpressures the sequencer,
+which backpressures the workers and, through the model fiber, the provider stream. Termination never depends on
+buffer space:
 
-- Cancel and deadline signals reach the sequencer through a control path (a `Deferred`) that the sequencer
-  races against its input queue, so they are accepted even when the input queue is full.
-- Publishing events is raced against the control path. If a control signal wins, the sequencer stops
-  publishing; events stay in the journal-derived trace.
-- Finalizers never publish events. They cancel work, complete `result`, and close the channel.
-- Tests: a consumer that never pulls, combined with a deadline, still finishes within the deadline plus
-  `cancelGrace`, and `result` completes.
+- Cancel, deadline and interpreter errors complete a `Deferred` (the control path). The sequencer checks it
+  before reading input and races it against the input queue.
+- Publishing waits for channel space only while the control path is empty, and that wait is raced against it.
+  After a control signal, events are offered without waiting; the first that does not fit stops delivery for
+  good, so a consumer sees a prefix of the events, never a gap.
+- Teardown never publishes. It stops the workers, the model call and the running tool, closes the channel and
+  completes the result.
+
+### 4.4 Commands issued versus effects started
+
+`ExecuteTool` means "may run", not "is running". Before running a body, the tool worker:
+
+1. decodes and validates the arguments (`Tool.prepare`). A failure is reported as `ToolFinished(Failed)` and
+   the body never runs;
+2. sends a start request; the sequencer journals `ToolStarted(cmd)` and replies whether the machine accepted it;
+3. runs the body only on a positive reply.
+
+Because the sequencer accepts inputs one at a time, a cancel accepted before the start means the body never
+runs and the machine records the tool as not started (no unknown outcome); a start accepted before the cancel
+means the body may have run, and the machine records `Unknown(AbortedInFlight)`. This is what makes
+"cancellation before an approved operation starts" safe and accurate. `ModelCallRequested`,
+`ToolExecutionRequested` and `ApprovalRequested` events mean issued; `ToolExecutionStarted` means started.
+
+### 4.5 Failures
+
+- Provider errors, approver errors (a denial), tool errors and argument errors are observations, not
+  interpreter failures.
+- If the interpreter itself fails (an internal error, or the run is cancelled from outside its control path),
+  teardown still runs and `result` fails with `InterpreterFailure(partial trace, journal, cause)`. No outcome is
+  invented; the partial state shows what was in flight.
 
 ## 5. Ownership and lifecycle
 
@@ -175,11 +225,12 @@ the `Supervisor` that started it; it cannot be moved to another supervisor later
 
 | Resource | Owner | Released when |
 |---|---|---|
-| HTTP client pool (M1+) | `SigRuntime` | Application shutdown |
-| Tool fibers | `SigRuntime`'s supervisor, started there from the beginning; the run holds only the fiber handle | Tool finishes; or the run's finalizer cancels it and waits up to `cancelGrace` |
-| Cancel-waiting fibers for abandoned tools | `SigRuntime`'s supervisor | The tool finally finishes; or runtime shutdown |
-| Run (sequencer, deadline timer, model stream fiber, event channel) | `RunHandle` resource | Run finishes, or the handle is released |
-| Provider response stream | The model-call fiber | Response complete, error, or the fiber is cancelled |
+| HTTP client pool (M1+) | `SigRuntime`, or the `Resource` that built the `ChatModel` | Application shutdown |
+| Tool body fibers | `SigRuntime`'s supervisor, started there from the beginning; the run holds only the fiber handle | Tool finishes; or the run's teardown cancels it and waits (increment 6); with a grace period and abandonment from increment 8 |
+| Per-call tool resources | The tool body (`Resource.use` inside it) | The call ends or is cancelled |
+| Run: sequencer, workers, deadline timer, model fiber, queues, event channel | The `RunHandle` resource (a run-scoped supervisor) | The run finishes, or the handle is released |
+| Provider response stream | The model fiber (`ChatModel.stream` acquires inside the stream) | Response complete, error, or the fiber is cancelled |
+| `RunResult` | The caller | Plain data |
 
 Why tool fibers start in the runtime supervisor: if they started in a run-scoped supervisor, closing the run
 scope would block on any tool that cannot be cancelled, and the run could not finish within `cancelGrace`.

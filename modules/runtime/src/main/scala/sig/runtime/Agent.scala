@@ -1,0 +1,80 @@
+/*
+ * Copyright 2026 Sig contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package sig.runtime
+
+import cats.{Applicative, Defer}
+import sig.machine.*
+import sig.model.*
+
+/**
+ * What an approver is asked: the exact call, the command it belongs to, and the tool's static description.
+ */
+final case class ApprovalRequest(command: CommandId, call: ToolCall, tool: ToolSpec)
+
+/**
+ * Decides whether an approval-required tool call may run (ADR-0013). The interpreter attaches the requested
+ * call to the decision itself, so an approver cannot approve different arguments than it was asked about.
+ *
+ * An approver that fails (raises an error) is treated as a denial: no tool runs on an approval that was not
+ * given.
+ */
+trait Approver[F[_]]:
+  def decide(request: ApprovalRequest): F[ApprovalDecision]
+
+object Approver:
+  def apply[F[_]](f: ApprovalRequest => F[ApprovalDecision]): Approver[F] = f(_)
+
+  /** The default: nothing that requires approval ever runs. */
+  def denyAll[F[_]: Applicative]: Approver[F] = denying("no approver is configured")
+
+  def denying[F[_]: Applicative](reason: String): Approver[F] =
+    _ => Applicative[F].pure(ApprovalDecision.Denied(reason))
+
+  /** Approves everything. For tests and trusted, offline tools only. */
+  def allowAll[F[_]: Applicative]: Approver[F] = _ => Applicative[F].pure(ApprovalDecision.Approved)
+
+  /** Runs `approver` lazily, so an approver that throws while building its effect still fails inside `F`. */
+  private[runtime] def guarded[F[_]: Defer](approver: Approver[F]): Approver[F] =
+    request => Defer[F].defer(approver.decide(request))
+
+/**
+ * Everything needed to run an agent: the validated `AgentSpec` the machine runs, the model, the tool
+ * implementations and the approver. Built with `Agent.of`, which guarantees that every tool the spec declares
+ * has exactly one implementation.
+ */
+final class Agent[F[_]] private (
+    val spec: AgentSpec,
+    val model: ChatModel[F],
+    val tools: Map[ToolName, Tool[F, ?, ?]],
+    val approver: Approver[F]
+)
+
+object Agent:
+  def of[F[_]: Applicative](
+      model: ChatModel[F],
+      tools: Vector[Tool[F, ?, ?]] = Vector.empty,
+      approver: Option[Approver[F]] = None,
+      instructions: Option[String] = None,
+      budget: Budget = Budget.default,
+      retry: RetryPolicy = RetryPolicy.default,
+      onDenial: DenialPolicy = DenialPolicy.ReportToModel
+  ): Either[String, Agent[F]] =
+    AgentSpec
+      .of(instructions, tools.map(_.spec), budget, retry, onDenial)
+      .map(spec =>
+        new Agent(spec, model, tools.map(t => t.name -> t).toMap, approver.getOrElse(Approver.denyAll[F]))
+      )

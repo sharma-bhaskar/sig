@@ -42,7 +42,7 @@ class TransitionSuite extends munit.FunSuite:
       trace.events,
       Vector(
         RunEvent.RunStarted(1),
-        RunEvent.ModelCallStarted(cmd(1), step = 1, attempt = 1),
+        RunEvent.ModelCallRequested(cmd(1), step = 1, attempt = 1),
         RunEvent.TextDelta(cmd(1), "It ships "),
         RunEvent.TextDelta(cmd(1), "today."),
         RunEvent.ModelCallCompleted(cmd(1), UsageReport.Observed(usage)),
@@ -300,6 +300,7 @@ class TransitionSuite extends munit.FunSuite:
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c2", refund))),
       ModelCompleted(cmd(1), None),
       ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True)),
+      ToolStarted(cmd(3)),
       DeadlineReached
     )
     val stopped = Outcome.Stopped(StopReason.BudgetExhausted(BudgetLimit.WallTime))
@@ -307,12 +308,43 @@ class TransitionSuite extends munit.FunSuite:
     assertEquals(ts.last.commands, Vector(Command.Abort(Vector(cmd(3)))))
     assertEquals(
       state.phase,
-      Phase.Finished(stopped, Vector(InFlight.ToolExecution(cmd(3), call("c2", refund))))
+      Phase.Finished(stopped, Vector(InFlight.ToolExecution(cmd(3), call("c2", refund), started = true)))
     )
     // The refund was in flight: whether it happened is unknown, and the run says so.
     val unknown =
       UnknownOutcome(cmd(3), call("c2", refund), ToolEffect.SideEffecting, UnknownReason.AbortedInFlight)
     assertEquals(state.unresolvedSideEffects, Vector(unknown))
+
+  test("a tool requested but not yet started is aborted without becoming unknown: its body never ran"):
+    val (state, ts) = steps(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", refund))),
+      ModelCompleted(cmd(1), None),
+      CancelRequested(CancelSource.Caller)
+    )
+    assertEquals(ts.last.commands, Vector(Command.Abort(Vector(cmd(2)))))
+    assertEquals(
+      state.phase,
+      Phase.Finished(
+        Outcome.Cancelled(CancelSource.Caller),
+        Vector(InFlight.ToolExecution(cmd(2), call("c1", refund), started = false))
+      )
+    )
+    assertEquals(state.unknownOutcomes, Vector.empty)
+    // A start confirmation that loses the race with the cancel is ignored: nothing may run.
+    val late = Machine.transition(spec, state, ToolStarted(cmd(2)))
+    assertEquals((late.state, late.commands, late.events), (state, Vector.empty, Vector.empty))
+
+  test("ToolStarted marks the tool started once; a second start is a protocol violation"):
+    val (state, ts) = steps(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
+      ModelCompleted(cmd(1), None),
+      ToolStarted(cmd(2))
+    )
+    assertEquals(ts.last.events, Vector(RunEvent.ToolExecutionStarted(cmd(2), call("c1", search))))
+    val again = Machine.transition(spec, state, ToolStarted(cmd(2)))
+    assert(again.state.outcome.exists(_.isInstanceOf[Outcome.Failed]))
 
   test("cancelling mid-stream aborts the model call and records its usage as an estimate"):
     val (state, ts) = steps(
@@ -338,6 +370,8 @@ class TransitionSuite extends munit.FunSuite:
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", refund))),
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c2", search))),
       ModelCompleted(cmd(1), None),
+      ToolStarted(cmd(2)),
+      ToolStarted(cmd(3)),
       ToolFinished(cmd(2), ToolOutcome.Unknown(UnknownReason.TimedOut))
     )
     assertEquals(
@@ -434,6 +468,7 @@ class TransitionSuite extends munit.FunSuite:
       Started(hello),
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", refund))),
       ModelCompleted(cmd(1), None),
+      ToolStarted(cmd(2)),
       CancelRequested(CancelSource.Caller),
       ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True))
     )

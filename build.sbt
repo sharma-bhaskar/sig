@@ -84,5 +84,9 @@ lazy val examples = project
   .dependsOn(core, runtime, testkit)
   .settings(
     name := "sig-examples",
+    Compile / run / mainClass := Some("sig.examples.LiveRunDemo"),
+    run / fork := true,
+    // Unpublished: no API docs (and IOApp's inherited docs carry links scaladoc cannot resolve).
+    Compile / doc / sources := Seq.empty,
     libraryDependencies += "io.circe" %% "circe-parser" % circeVersion
   )

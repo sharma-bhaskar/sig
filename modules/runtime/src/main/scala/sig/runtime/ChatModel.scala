@@ -65,8 +65,9 @@ object ModelObservations:
    */
   def of[F[_]](model: ChatModel[F], command: Command.CallModel): Stream[F, Observation] =
     val id = command.id
-    val observations = model
-      .stream(ModelCall(command.request, command.maxOutputTokens))
+    // suspend: a provider that throws while building its stream is reported like one that fails in it.
+    val observations = Stream
+      .suspend(model.stream(ModelCall(command.request, command.maxOutputTokens)))
       .map {
         case ModelStreamEvent.Chunk(chunk) => Observation.ModelChunkReceived(id, chunk)
         case ModelStreamEvent.Completed(usage) => Observation.ModelCompleted(id, usage)

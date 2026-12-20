@@ -18,7 +18,7 @@ package sig.runtime
 
 import cats.MonadThrow
 import cats.syntax.all.*
-import io.circe.{Decoder, Encoder, Json}
+import io.circe.{Decoder, DecodingFailure, Encoder, Json}
 import sig.model.*
 
 /**
@@ -74,7 +74,11 @@ final case class Tool[F[_], In, Out] private (
   def prepare(arguments: Json)(using F: MonadThrow[F]): Either[String, F[ToolOutcome]] =
     def invalid(detail: String) = s"invalid arguments for tool '${name.value}': $detail"
     for
-      in <- decoder.decodeJson(arguments).leftMap(e => invalid(e.getMessage))
+      in <- Either
+        .catchNonFatal(decoder.decodeJson(arguments))
+        .leftMap(e => DecodingFailure(e.getMessage, Nil))
+        .flatten
+        .leftMap(e => invalid(e.getMessage))
       _ <- validate(in).leftMap(invalid)
     yield F.catchNonFatal(body(in)).flatten.attempt.map {
       case Right(out) => ToolOutcome.Succeeded(encoder(out))

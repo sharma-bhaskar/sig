@@ -96,6 +96,7 @@ object Generators:
     Gen.zip(genCommandId, genModelChunk).map(Observation.ModelChunkReceived(_, _)),
     Gen.zip(genCommandId, Gen.option(genUsage)).map(Observation.ModelCompleted(_, _)),
     Gen.zip(genCommandId, genModelError).map(Observation.ModelFailed(_, _)),
+    genCommandId.map(Observation.ToolStarted(_)),
     Gen.zip(genCommandId, genToolOutcome).map(Observation.ToolFinished(_, _)),
     Gen
       .zip(
@@ -123,12 +124,13 @@ object Generators:
   )
 
   val genRunEvent: Gen[RunEvent] = Gen.oneOf(
+    Gen.zip(genCommandId, genToolCall).map(RunEvent.ToolExecutionStarted(_, _)),
     Gen.zip(genCommandId, genToolCall).map(RunEvent.ApprovalRequested(_, _)),
     Gen.zip(genCommandId, genToolCall).map(RunEvent.ApprovalGranted(_, _)),
     Gen.zip(genToolCall, genText).map(RunEvent.ToolDenied(_, _)),
     Gen.zip(genCommandId, genText).map(RunEvent.ApprovalIgnored(_, _)),
     Gen.choose(0, 5).map(RunEvent.RunStarted(_)),
-    Gen.zip(genCommandId, Gen.choose(1, 9), Gen.choose(1, 3)).map(RunEvent.ModelCallStarted(_, _, _)),
+    Gen.zip(genCommandId, Gen.choose(1, 9), Gen.choose(1, 3)).map(RunEvent.ModelCallRequested(_, _, _)),
     Gen.zip(genCommandId, genText).map(RunEvent.TextDelta(_, _)),
     Gen.zip(genCommandId, genToolCall).map(RunEvent.ToolCallReceived(_, _)),
     Gen.zip(genCommandId, genUsageReport).map(RunEvent.ModelCallCompleted(_, _)),

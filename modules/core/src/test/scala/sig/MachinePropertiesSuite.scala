@@ -109,7 +109,7 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
       1 -> genCancelSource.map(CancelRequested(_))
     )
     val settleable = state.unknownOutcomes.map(_.command) ++ (state.phase match
-      case Phase.Finished(_, unresolved) => unresolved.collect { case InFlight.ToolExecution(c, _) => c }
+      case Phase.Finished(_, unresolved) => unresolved.collect { case InFlight.ToolExecution(c, _, _) => c }
       case _ => Vector.empty)
     val late = Option.when(settleable.nonEmpty)(
       Gen.zip(Gen.oneOf(settleable), genToolOutcome).map(ToolFinished(_, _))
@@ -128,13 +128,17 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
           1 -> genModelError.map(ModelFailed(cmd, _))
         )
       case Phase.AwaitingTools(batch) =>
-        val executing = batch.collect { case BatchEntry.Executing(c, _) => c }
+        val executing = batch.collect { case BatchEntry.Executing(c, _, _) => c }
         val awaiting = batch.collect { case BatchEntry.AwaitingApproval(c, call) => (c, call) }
+        val unstarted = batch.collect { case BatchEntry.Executing(c, _, false) => c }
         val finishes = Option.when(executing.nonEmpty)(
           8 -> Gen.zip(Gen.oneOf(executing), genToolOutcome).map(ToolFinished(_, _))
         )
+        val starts = Option.when(unstarted.nonEmpty)(8 -> Gen.oneOf(unstarted).map(ToolStarted(_)))
         val decisions = Option.when(awaiting.nonEmpty)(8 -> Gen.oneOf(awaiting).flatMap(genDecision))
-        Gen.frequency((finishes.toList ++ decisions.toList :+ (1 -> genStrayDecision(state)))*)
+        Gen.frequency(
+          (finishes.toList ++ starts.toList ++ decisions.toList :+ (1 -> genStrayDecision(state)))*
+        )
       case _: Phase.Finished => genObservation
     Gen.frequency(
       (List(30 -> valid, 2 -> signals, 1 -> genObservation, 1 -> genStrayDecision(state)) ++ late
@@ -256,7 +260,7 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
         val executingSideEffect = (before.phase, o) match
           case (Phase.AwaitingTools(batch), ToolFinished(cmd, _: ToolOutcome.Unknown)) =>
             batch.exists {
-              case BatchEntry.Executing(`cmd`, call) =>
+              case BatchEntry.Executing(`cmd`, call, _) =>
                 spec.tool(call.name).exists(_.onUnknown == UnknownOutcomePolicy.Halt)
               case _ => false
             }
@@ -273,7 +277,7 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
       stepsOf(obs).forall { case (before, _, t) =>
         val inFlight: Set[CommandId] = before.phase match
           case Phase.AwaitingModel(cmd, _, _, _) => Set(cmd)
-          case Phase.AwaitingTools(batch) => batch.collect { case BatchEntry.Executing(c, _) => c }.toSet
+          case Phase.AwaitingTools(batch) => batch.collect { case BatchEntry.Executing(c, _, _) => c }.toSet
           case _ => Set.empty
         t.commands.forall {
           case Command.Abort(ids) => ids.nonEmpty && ids.toSet.subsetOf(inFlight)
@@ -325,17 +329,26 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
       ids.forall(_.value.nonEmpty) && ids.distinct == ids
     }
 
-  property("every tool execution aborted at the finish is recorded as an unknown outcome"):
+  property("an aborted tool is unknown if and only if it had started"):
     forAll(genAny) { obs =>
       val state = Machine.run(spec, obs).state
+      def unknownAborted(cmd: CommandId) =
+        state.unknownOutcomes.exists(u => u.command == cmd && u.reason == UnknownReason.AbortedInFlight)
       state.phase match
         case Phase.Finished(_, aborted) =>
-          aborted
-            .collect { case InFlight.ToolExecution(cmd, _) => cmd }
-            .forall(cmd =>
-              state.unknownOutcomes.exists(u => u.command == cmd && u.reason == UnknownReason.AbortedInFlight)
-            )
+          aborted.forall {
+            case InFlight.ToolExecution(cmd, _, started) => unknownAborted(cmd) == started
+            case _ => true
+          }
         case _ => true
+    }
+
+  property("ToolStarted is accepted at most once per command, and only for a requested, unfinished tool"):
+    forAll(genAny) { obs =>
+      val trace = Machine.run(spec, obs)
+      val started = trace.events.collect { case RunEvent.ToolExecutionStarted(c, _) => c }
+      val requested = trace.commands.collect { case Command.ExecuteTool(c, _) => c }.toSet
+      started.distinct == started && started.forall(requested.contains)
     }
 
   property("after the finish the execution record is frozen; only settlement accounting may grow"):
