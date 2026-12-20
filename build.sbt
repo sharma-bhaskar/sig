@@ -38,4 +38,7 @@ lazy val examples = project
   .in(file("modules/examples"))
   .enablePlugins(NoPublishPlugin)
   .dependsOn(core)
-  .settings(name := "sig-examples")
+  .settings(
+    name := "sig-examples",
+    libraryDependencies += "io.circe" %% "circe-parser" % circeVersion
+  )

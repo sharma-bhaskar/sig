@@ -15,6 +15,25 @@ Refinements from the review:
 - R6. Unknown outcomes of side effects are explicit and never repeated automatically (ADR-0015).
 - R7. Cancellation, deadlines and finalization cannot deadlock on a full event channel (ADR-0016).
 
+## Progress
+
+| Increment | State | Commit message |
+|---|---|---|
+| 0. Build skeleton | Done | Increment 0: build skeleton |
+| 1. Core data model | Done | Increment 1: core execution data model |
+| 2. Pure transition | Done, awaiting review | Increment 2: pure state transition function |
+| 3–10 | Not started; waits for the execution model review | |
+
+Deviations so far, each reflected in ARCHITECTURE.md:
+
+- `sig-testkit` is created in increment 5 instead of 0; an empty module would only add publishing surface.
+- Cats Effect and FS2 are not dependencies yet (increment 5).
+- No Circe codec for `Command`: commands are derived, never stored. Added if replay divergence reports need it.
+- Input validation (non-empty; every tool result answers an earlier call) and reuse protection for call ids in
+  the input were added in increment 2; the plan did not mention them.
+- `RunState` tracks `unknownOutcomes` and `lateSettlements` (instead of only post-finish settlements), because an
+  unknown outcome can settle while the run is still going.
+
 ## Goal
 
 Prove, with running code and tests, that an agent run can be a pure state machine driven by an effectful

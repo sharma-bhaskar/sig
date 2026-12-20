@@ -1,0 +1,362 @@
+/*
+ * Copyright 2026 Sig contributors
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package sig
+
+import io.circe.Json
+import sig.Fixtures.*
+import sig.machine.*
+import sig.machine.Observation.*
+import sig.model.*
+
+/** Example-based tests: one per transition in ARCHITECTURE.md section 3.1, plus invalid transitions. */
+class TransitionSuite extends munit.FunSuite:
+
+  private val usage = Usage(120, 30)
+
+  test("a text reply streams deltas and succeeds with the concatenated text"):
+    val trace = Machine.run(
+      spec,
+      Vector(
+        Started(hello),
+        ModelChunkReceived(cmd(1), ModelChunk.Text("It ships ")),
+        ModelChunkReceived(cmd(1), ModelChunk.Text("today.")),
+        ModelCompleted(cmd(1), Some(usage))
+      )
+    )
+    assertEquals(trace.state.outcome, Some(Outcome.Succeeded("It ships today.")))
+    assertEquals(
+      trace.events,
+      Vector(
+        RunEvent.RunStarted(1),
+        RunEvent.ModelCallStarted(cmd(1), step = 1, attempt = 1),
+        RunEvent.TextDelta(cmd(1), "It ships "),
+        RunEvent.TextDelta(cmd(1), "today."),
+        RunEvent.ModelCallCompleted(cmd(1), UsageReport.Observed(usage)),
+        RunEvent.RunFinished(Outcome.Succeeded("It ships today."))
+      )
+    )
+    assertEquals(
+      trace.commands,
+      Vector(Command.CallModel(cmd(1), ModelRequest(spec.instructions, hello, spec.tools), attempt = 1))
+    )
+    assertEquals(trace.state.transcript.last, Message.Assistant("It ships today.", Vector.empty))
+    assertEquals(trace.state.ledger, Vector(LedgerEntry(cmd(1), UsageReport.Observed(usage))))
+
+  test("missing usage is recorded as unreported, never as zero"):
+    val trace = Machine.run(spec, Vector(Started(hello), ModelCompleted(cmd(1), None)))
+    assertEquals(trace.state.ledger, Vector(LedgerEntry(cmd(1), UsageReport.Unreported)))
+
+  test("an empty conversation fails as invalid input without calling the model"):
+    val trace = Machine.run(spec, Vector(Started(Vector.empty)))
+    assertEquals(
+      trace.state.outcome,
+      Some(Outcome.Failed(RunError.InvalidInput("the conversation is empty")))
+    )
+    assertEquals(trace.commands, Vector.empty)
+
+  test("a tool result that answers no earlier tool call is invalid input"):
+    val input =
+      Vector(Message.User("hi"), Message.ToolResult(CallId("x"), search, ToolResultContent.Output(Json.True)))
+    assertEquals(
+      outcomeOf(Started(input)),
+      Some(
+        Outcome.Failed(RunError.InvalidInput("tool result for call 'x' does not answer an earlier tool call"))
+      )
+    )
+
+  test("a conversation that already contains tool calls is accepted, and their ids cannot be reused"):
+    val earlier = call("c1", refund)
+    val input = Vector(
+      Message.User("refund A-17"),
+      Message.Assistant("", Vector(earlier)),
+      Message.ToolResult(CallId("c1"), refund, ToolResultContent.Output(Json.True)),
+      Message.User("and again?")
+    )
+    val (state, ts) = steps(
+      Started(input),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(earlier)),
+      ModelCompleted(cmd(1), None)
+    )
+    assertEquals(state.toolCalls, 0)
+    assert(ts.flatMap(_.events).exists {
+      case RunEvent.ToolCallRejected(c, reason) => c == earlier && reason.startsWith("duplicate tool call id")
+      case _ => false
+    })
+
+  test("valid tool calls execute; an unknown tool is answered with an error and never executed"):
+    val (state, ts) = steps(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c2", ToolName("delete_everything")))),
+      ModelCompleted(cmd(1), Some(usage))
+    )
+    assertEquals(ts.last.commands, Vector(Command.ExecuteTool(cmd(2), call("c1", search))))
+    assert(ts.last.events.exists {
+      case RunEvent.ToolCallRejected(c, reason) => c.id == CallId("c2") && reason.contains("unknown tool")
+      case _ => false
+    })
+    assertEquals(state.toolCalls, 1)
+    assert(state.phase.isInstanceOf[Phase.AwaitingTools])
+
+  test("tool results reach the model in call order, whatever order the tools finish in"):
+    val (state, ts) = steps(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c2", lookup))),
+      ModelCompleted(cmd(1), None),
+      ToolFinished(cmd(3), ToolOutcome.Succeeded(Json.fromString("second"))),
+      ToolFinished(cmd(2), ToolOutcome.Failed("timeout talking to search"))
+    )
+    val results = state.transcript.collect { case r: Message.ToolResult => r }
+    assertEquals(
+      results,
+      Vector(
+        Message.ToolResult(CallId("c1"), search, ToolResultContent.Error("timeout talking to search")),
+        Message.ToolResult(CallId("c2"), lookup, ToolResultContent.Output(Json.fromString("second")))
+      )
+    )
+    // Events keep the observed completion order.
+    val finishedOrder = ts.flatMap(_.events).collect { case RunEvent.ToolFinished(c, _, _) => c }
+    assertEquals(finishedOrder, Vector(cmd(3), cmd(2)))
+    // The next model call is a new step and sees the full transcript.
+    assertEquals(state.step, 2)
+    ts.last.commands match
+      case Vector(Command.CallModel(id, request, 1)) =>
+        assertEquals(id, cmd(4))
+        assertEquals(request.messages, state.transcript)
+      case other => fail(s"expected one CallModel, got $other")
+
+  test("if every requested call is rejected, the model is asked again immediately"):
+    val (state, ts) = steps(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", ToolName("nope")))),
+      ModelCompleted(cmd(1), None)
+    )
+    assertEquals(state.toolCalls, 0)
+    assert(ts.last.commands.forall(_.isInstanceOf[Command.CallModel]))
+    assertEquals(
+      state.transcript.last,
+      Message.ToolResult(
+        CallId("c1"),
+        ToolName("nope"),
+        ToolResultContent.Error("unknown tool 'nope'; the call was not executed")
+      )
+    )
+
+  test("a call id repeated in one reply, or reused from an earlier step, is never executed twice"):
+    val (state, ts) = steps(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", refund))),
+      ModelCompleted(cmd(1), None),
+      ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True)),
+      ModelChunkReceived(cmd(3), ModelChunk.ToolCallChunk(call("c1", refund))),
+      ModelCompleted(cmd(3), None)
+    )
+    val executed = ts.flatMap(_.commands).collect { case Command.ExecuteTool(_, c) => c }
+    assertEquals(executed, Vector(call("c1", search)))
+    assertEquals(state.toolCalls, 1)
+
+  test("a retryable model failure retries the same step, and the retry counts as a model call"):
+    val error = ModelError("overloaded", retryable = true)
+    val (state, ts) = steps(Started(hello), ModelFailed(cmd(1), error))
+    assertEquals(
+      ts.last.commands,
+      Vector(Command.CallModel(cmd(2), ModelRequest(spec.instructions, hello, spec.tools), 2))
+    )
+    assertEquals(ts.last.events.head, RunEvent.ModelCallFailed(cmd(1), error, willRetry = true))
+    assertEquals((state.step, state.modelCalls), (1, 2))
+    assertEquals(state.ledger, Vector(LedgerEntry(cmd(1), UsageReport.Unreported)))
+
+  test("partial output from a failed attempt is discarded before the retry"):
+    val trace = Machine.run(
+      spec,
+      Vector(
+        Started(hello),
+        ModelChunkReceived(cmd(1), ModelChunk.Text("half an ans")),
+        ModelFailed(cmd(1), ModelError("connection reset", retryable = true)),
+        ModelChunkReceived(cmd(2), ModelChunk.Text("Full answer.")),
+        ModelCompleted(cmd(2), None)
+      )
+    )
+    assertEquals(trace.state.outcome, Some(Outcome.Succeeded("Full answer.")))
+
+  test("retries stop at maxAttemptsPerCall; non-retryable errors fail at once"):
+    val transient = ModelError("overloaded", retryable = true)
+    assertEquals(
+      outcomeOf(Started(hello), ModelFailed(cmd(1), transient), ModelFailed(cmd(2), transient)),
+      Some(Outcome.Failed(RunError.ModelFailure(transient, attempts = 2)))
+    )
+    val fatal = ModelError("invalid api key", retryable = false)
+    assertEquals(
+      outcomeOf(Started(hello), ModelFailed(cmd(1), fatal)),
+      Some(Outcome.Failed(RunError.ModelFailure(fatal, attempts = 1)))
+    )
+
+  test("a deadline while tools run stops the run and aborts the tools still executing"):
+    val (state, ts) = steps(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c2", lookup))),
+      ModelCompleted(cmd(1), None),
+      ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True)),
+      DeadlineReached
+    )
+    assertEquals(state.outcome, Some(Outcome.Stopped(StopReason.BudgetExhausted(BudgetLimit.WallTime))))
+    assertEquals(ts.last.commands, Vector(Command.Abort(Vector(cmd(3)))))
+    assertEquals(
+      state.phase,
+      Phase.Finished(state.outcome.get, Vector(InFlight.ToolExecution(cmd(3), call("c2", lookup))))
+    )
+
+  test("cancelling mid-stream aborts the model call and records its usage as unreported"):
+    val (state, ts) = steps(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.Text("Let me")),
+      CancelRequested(CancelSource.ConsumerGone)
+    )
+    assertEquals(state.outcome, Some(Outcome.Cancelled(CancelSource.ConsumerGone)))
+    assertEquals(ts.last.commands, Vector(Command.Abort(Vector(cmd(1)))))
+    assertEquals(state.ledger, Vector(LedgerEntry(cmd(1), UsageReport.Unreported)))
+
+  test("cancelling before the run starts finishes it with nothing to abort"):
+    val (state, ts) = steps(CancelRequested(CancelSource.Caller))
+    assertEquals(state.outcome, Some(Outcome.Cancelled(CancelSource.Caller)))
+    assertEquals(ts.last.commands, Vector.empty)
+
+  test("an unknown outcome of a side-effecting tool stops the run and aborts the rest of the batch"):
+    val (state, ts) = steps(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", refund))),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c2", search))),
+      ModelCompleted(cmd(1), None),
+      ToolFinished(cmd(2), ToolOutcome.Unknown(UnknownReason.TimedOut))
+    )
+    assertEquals(
+      state.outcome,
+      Some(Outcome.Stopped(StopReason.UnknownSideEffect(call("c1", refund), UnknownReason.TimedOut)))
+    )
+    assertEquals(ts.last.commands, Vector(Command.Abort(Vector(cmd(3)))))
+    assertEquals(
+      state.unknownOutcomes,
+      Vector(UnknownOutcome(cmd(2), call("c1", refund), UnknownReason.TimedOut))
+    )
+
+  test("after an unknown side effect, its real outcome is recorded once, without events or commands"):
+    val (state, ts) = steps(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", refund))),
+      ModelCompleted(cmd(1), None),
+      ToolFinished(cmd(2), ToolOutcome.Unknown(UnknownReason.TimedOut)),
+      ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.fromString("refunded"))),
+      ToolFinished(cmd(2), ToolOutcome.Failed("duplicate report"))
+    )
+    assertEquals(
+      state.lateSettlements,
+      Vector(LateSettlement(cmd(2), call("c1", refund), ToolOutcome.Succeeded(Json.fromString("refunded"))))
+    )
+    assert(ts.drop(4).forall(t => t.commands.isEmpty && t.events.isEmpty))
+
+  test("an unknown outcome of a read-only tool is reported to the model, and a later settlement is an event"):
+    val (state, ts) = steps(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
+      ModelCompleted(cmd(1), None),
+      ToolFinished(cmd(2), ToolOutcome.Unknown(UnknownReason.Abandoned)),
+      ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True))
+    )
+    assert(
+      state.transcript.contains(
+        Message.ToolResult(CallId("c1"), search, ToolResultContent.OutcomeUnknown(UnknownReason.Abandoned))
+      )
+    )
+    assertEquals(
+      ts.last.events,
+      Vector(RunEvent.ToolSettledLate(cmd(2), call("c1", search), ToolOutcome.Succeeded(Json.True)))
+    )
+    assertEquals(state.outcome, None)
+    // The model is not told; the settlement is recorded for inspection only.
+    assertEquals(ts.last.commands, Vector.empty)
+
+  test("a tool aborted by cancellation can still settle after the run finished"):
+    val (state, _) = steps(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", refund))),
+      ModelCompleted(cmd(1), None),
+      CancelRequested(CancelSource.Caller),
+      ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True))
+    )
+    assertEquals(state.outcome, Some(Outcome.Cancelled(CancelSource.Caller)))
+    assertEquals(state.lateSettlements.map(_.command), Vector(cmd(2)))
+
+  test("the terminal state absorbs every further observation"):
+    val done = Machine.run(spec, Vector(Started(hello), ModelCompleted(cmd(1), None))).state
+    val later = Vector(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.Text("x")),
+      ModelCompleted(cmd(1), None),
+      ToolFinished(cmd(9), ToolOutcome.Succeeded(Json.True)),
+      DeadlineReached,
+      CancelRequested(CancelSource.Caller)
+    )
+    later.foreach { obs =>
+      assertEquals(Machine.transition(spec, done, obs), Transition(done, Vector.empty, Vector.empty))
+    }
+
+  // ---- protocol violations ----
+
+  private def violation(observations: Observation*): Option[String] =
+    outcomeOf(observations*) match
+      case Some(Outcome.Failed(RunError.ProtocolViolation(detail))) => Some(detail)
+      case _ => None
+
+  test("starting twice is a protocol violation"):
+    assertEquals(violation(Started(hello), Started(hello)), Some("Started is not valid while AwaitingModel"))
+
+  test("a model observation before the run started is a protocol violation"):
+    assertEquals(
+      violation(ModelCompleted(cmd(1), None)),
+      Some("ModelCompleted is not valid while NotStarted")
+    )
+
+  test("a chunk for a command that is not in flight is a protocol violation, and the real call is aborted"):
+    val (state, ts) = steps(Started(hello), ModelChunkReceived(cmd(7), ModelChunk.Text("stale")))
+    assert(state.outcome.exists(_.isInstanceOf[Outcome.Failed]))
+    assertEquals(ts.last.commands, Vector(Command.Abort(Vector(cmd(1)))))
+
+  test("a tool result while waiting for the model, or for an unknown command, is a protocol violation"):
+    assert(violation(Started(hello), ToolFinished(cmd(1), ToolOutcome.Succeeded(Json.True))).isDefined)
+    assert(
+      violation(
+        Started(hello),
+        ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
+        ModelCompleted(cmd(1), None),
+        ToolFinished(cmd(99), ToolOutcome.Succeeded(Json.True))
+      ).isDefined
+    )
+
+  test("reporting the same tool twice is a protocol violation"):
+    assert(
+      violation(
+        Started(hello),
+        ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
+        ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c2", search))),
+        ModelCompleted(cmd(1), None),
+        ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True)),
+        ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True))
+      ).isDefined
+    )

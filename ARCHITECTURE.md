@@ -56,14 +56,19 @@ Properties the transition function satisfies, each covered by tests:
 4. **Each tool call executes at most once.** No call id appears in two `ExecuteTool` commands; an unknown outcome
    is never retried automatically (ADR-0015).
 5. **Command ids are deterministic.** They come from a counter in the state, so replay reproduces them.
-6. **Deterministic.** Same spec and same observation sequence give the same transitions. State uses ordered
-   collections only.
+6. **Deterministic.** Same spec and same observation sequence give the same transitions. State collections that
+   are iterated are ordered; the one set (`executedCallIds`) is used only for membership.
+7. **Valid input only.** The conversation must be non-empty and every tool result in it must answer an earlier
+   tool call. Call ids already present in the input can never be executed again.
+8. **Completed work is never aborted.** `Abort` names only commands still in flight when the run finishes.
 
 ### 3.1 Phases and transitions
 
 ```text
 NotStarted
-  └─ Started(input) ────────────────────────► AwaitingModel(attempt 1) + CallModel
+  ├─ Started(valid input) ──────────────────► AwaitingModel(attempt 1) + CallModel
+  └─ Started(invalid input) ────────────────► Finished(Failed(InvalidInput))
+                                              (empty, or a tool result answering no earlier tool call)
 AwaitingModel(cmd, attempt, partial)
   ├─ ModelChunk(cmd, Text | ToolCall) ──────► same phase, chunk appended + TextDelta / ToolCallReceived event
   ├─ ModelCompleted(cmd), no tool calls ────► Finished(Succeeded(text))
@@ -76,6 +81,7 @@ AwaitingTools(pending, results)
   ├─ ToolFinished(cmd, Unknown), read-only ─► record "outcome unknown" result for the model; continue
   └─ ToolFinished(cmd, Unknown), side effect► Finished(Stopped(UnknownSideEffect)) + Abort(other pending)
 any non-terminal phase
+  ├─ ToolFinished(cmd) for an unknown outcome► same phase; recorded once as a late settlement + ToolSettledLate
   ├─ DeadlineReached ───────────────────────► Finished(Stopped(BudgetExhausted(WallTime))) + Abort(in-flight)
   ├─ CancelRequested(source) ───────────────► Finished(Cancelled(source)) + Abort(in-flight)
   └─ anything else ─────────────────────────► Finished(Failed(ProtocolViolation)) + Abort(in-flight)
@@ -230,8 +236,9 @@ The journal header records the machine version and an agent-spec hash.
 
 ## 9. Modules
 
-M0 has `sig-core` (model, machine; interpreters later) and `sig-testkit` (generators, scripted model). The pure
-machine depends only on Circe (for journal codecs); Cats Effect and FS2 are added with the interpreter.
+Today: `sig-core` (packages `sig.model` and `sig.machine`) and `sig-examples` (unpublished). `sig-testkit`
+arrives with the scripted model in increment 5; until then generators live in the core test sources. The pure
+machine depends only on Circe (for journal and event codecs); Cats Effect and FS2 arrive with the interpreter.
 
 ## 10. Security
 

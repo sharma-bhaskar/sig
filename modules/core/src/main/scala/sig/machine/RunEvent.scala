@@ -45,5 +45,11 @@ enum RunEvent derives ConfiguredCodec:
 
   case ToolFinished(command: CommandId, call: ToolCall, outcome: ToolOutcome)
 
+  /**
+   * A tool whose outcome was unknown has since finished. Emitted only while the run is still going; after it
+   * has finished, settlements are recorded in the state without events.
+   */
+  case ToolSettledLate(command: CommandId, call: ToolCall, outcome: ToolOutcome)
+
   /** Emitted exactly once, by the transition that finishes the run. */
   case RunFinished(outcome: Outcome)

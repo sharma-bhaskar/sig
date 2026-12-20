@@ -41,8 +41,14 @@ enum InFlight:
 
   def command: CommandId
 
-/** A tool outcome that arrived after the run had finished. */
-final case class LateSettlement(command: CommandId, outcome: ToolOutcome)
+/** A tool whose outcome Sig does not know (ADR-0015). It may still settle later. */
+final case class UnknownOutcome(command: CommandId, call: ToolCall, reason: UnknownReason)
+
+/**
+ * The real outcome of a tool that was earlier unknown or aborted, reported after Sig stopped waiting for it.
+ * It is recorded for inspection and never changes what the run decided.
+ */
+final case class LateSettlement(command: CommandId, call: ToolCall, outcome: ToolOutcome)
 
 /** Where the run is. */
 enum Phase:
@@ -68,7 +74,12 @@ enum Phase:
  * @param toolCalls
  *   every `ExecuteTool` issued
  * @param executedCallIds
- *   call ids already sent for execution, so none is executed twice (ADR-0015)
+ *   call ids already used, in the input conversation or sent for execution, so none is executed twice
+ *   (ADR-0015). Used for membership only, never iterated, so hash ordering cannot affect determinism.
+ * @param unknownOutcomes
+ *   tools whose outcome was reported as unknown, in the order reported
+ * @param lateSettlements
+ *   real outcomes that arrived later for unknown or aborted tools, in the order observed
  */
 final case class RunState(
     phase: Phase,
@@ -79,7 +90,8 @@ final case class RunState(
     nextCommandId: Long,
     executedCallIds: Set[CallId],
     ledger: Vector[LedgerEntry],
-    settledAfterFinish: Vector[LateSettlement]
+    unknownOutcomes: Vector[UnknownOutcome],
+    lateSettlements: Vector[LateSettlement]
 ):
   def isFinished: Boolean = phase match
     case _: Phase.Finished => true
@@ -99,7 +111,8 @@ object RunState:
     nextCommandId = 1L,
     executedCallIds = Set.empty,
     ledger = Vector.empty,
-    settledAfterFinish = Vector.empty
+    unknownOutcomes = Vector.empty,
+    lateSettlements = Vector.empty
   )
 
 /** The result of one transition: the next state, the commands to perform, and the events to publish. */

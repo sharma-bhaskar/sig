@@ -121,6 +121,7 @@ object Generators:
     Gen.zip(genToolCall, genText).map(RunEvent.ToolCallRejected(_, _)),
     Gen.zip(genCommandId, genToolCall).map(RunEvent.ToolExecutionRequested(_, _)),
     Gen.zip(genCommandId, genToolCall, genToolOutcome).map(RunEvent.ToolFinished(_, _, _)),
+    Gen.zip(genCommandId, genToolCall, genToolOutcome).map(RunEvent.ToolSettledLate(_, _, _)),
     genOutcome.map(RunEvent.RunFinished(_))
   )
 
