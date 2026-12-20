@@ -1,3 +1,5 @@
+import org.typelevel.sbt.gha.{Permissions, PermissionValue}
+
 // Working name: the organization and package will change when the project is renamed (see ROADMAP.md).
 ThisBuild / tlBaseVersion := "0.0"
 ThisBuild / organization := "io.github.sigruntime"
@@ -13,6 +15,14 @@ ThisBuild / crossScalaVersions := Seq(Scala3)
 ThisBuild / githubWorkflowJavaVersions := Seq(JavaSpec.temurin("17"))
 // Nothing is published during M0.
 ThisBuild / tlCiReleaseBranches := Seq.empty
+
+// The dependency-graph job needs to write a snapshot. Grant that to this job only, rather than making the
+// repository's default workflow token read-write for every job.
+ThisBuild / githubWorkflowAddedJobs ~= (_.map { job =>
+  if (job.id == "dependency-submission")
+    job.withPermissions(Some(Permissions.Specify.defaultRestrictive.withContents(PermissionValue.Write)))
+  else job
+})
 
 val circeVersion = "0.14.15"
 val munitVersion = "1.3.7"
