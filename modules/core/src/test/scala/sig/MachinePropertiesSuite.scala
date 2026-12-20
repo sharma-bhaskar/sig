@@ -43,6 +43,32 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
 
   // ---- generators ----
 
+  private val genSmallUsage: Gen[Usage] = Gen.zip(Gen.choose(0L, 400L), Gen.choose(0L, 200L)).map(Usage(_, _))
+
+  /** Specs with small, varied budgets, so every limit is hit often. */
+  private val genBudgetedSpec: Gen[AgentSpec] =
+    for
+      models <- Gen.choose(1, 6)
+      tools <- Gen.choose(0, 5)
+      total <- Gen.option(Gen.choose(1L, 3000L))
+      perCall <- Gen.option(Gen.choose(1, 500)).map(_.filter(p => total.forall(p <= _)))
+      attempts <- Gen.choose(1, 3)
+    yield AgentSpec
+      .of(
+        tools = spec.tools,
+        budget = Budget.default.copy(
+          maxModelCalls = models,
+          maxToolCalls = tools,
+          maxTotalTokens = total,
+          maxOutputTokensPerCall = perCall
+        ),
+        retry = RetryPolicy(attempts)
+      )
+      .fold(sys.error, identity)
+
+  private val genBudgetedRun: Gen[(AgentSpec, Vector[Observation])] =
+    genBudgetedSpec.flatMap(s => genRun(60, s).map((s, _)))
+
   private val callIdPool = Gen.oneOf("a", "b", "c", "d", "e", "f").map(CallId(_))
   private val namePool =
     Gen.frequency(4 -> Gen.oneOf(search, lookup, refund), 1 -> Gen.const(ToolName("missing")))
@@ -73,10 +99,10 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
           1 -> Gen.nonEmptyListOf(genMessage).map(ms => Started(ms.toVector)), // usually invalid input
           1 -> Gen.const(Started(Vector.empty))
         )
-      case Phase.AwaitingModel(cmd, _, _) =>
+      case Phase.AwaitingModel(cmd, _, _, _) =>
         Gen.frequency(
           6 -> genReplyChunk.map(ModelChunkReceived(cmd, _)),
-          3 -> Gen.option(genUsage).map(ModelCompleted(cmd, _)),
+          3 -> Gen.option(genSmallUsage).map(ModelCompleted(cmd, _)),
           1 -> genModelError.map(ModelFailed(cmd, _))
         )
       case Phase.AwaitingTools(batch) =>
@@ -87,12 +113,12 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
       (List(30 -> valid, 2 -> signals, 1 -> genObservation) ++ late.map(4 -> _).toList)*
     )
 
-  private def genRun(maxLength: Int): Gen[Vector[Observation]] =
+  private def genRun(maxLength: Int, s: AgentSpec = spec): Gen[Vector[Observation]] =
     def loop(state: RunState, acc: Vector[Observation], remaining: Int): Gen[Vector[Observation]] =
       if remaining == 0 then Gen.const(acc)
       else
         nextObservation(state).flatMap { obs =>
-          loop(Machine.transition(spec, state, obs).state, acc :+ obs, remaining - 1)
+          loop(Machine.transition(s, state, obs).state, acc :+ obs, remaining - 1)
         }
     Gen.choose(1, maxLength).flatMap(loop(RunState.initial, Vector.empty, _))
 
@@ -104,17 +130,20 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
   // ---- helpers ----
 
   /** Every (state before, observation, transition) triple of a run. */
-  private def stepsOf(observations: Vector[Observation]): Vector[(RunState, Observation, Transition)] =
+  private def stepsOf(
+      observations: Vector[Observation],
+      s: AgentSpec = spec
+  ): Vector[(RunState, Observation, Transition)] =
     observations
       .scanLeft((RunState.initial, Option.empty[(RunState, Observation, Transition)])) {
         case ((state, _), obs) =>
-          val t = Machine.transition(spec, state, obs)
+          val t = Machine.transition(s, state, obs)
           (t.state, Some((state, obs, t)))
       }
       .flatMap(_._2)
 
   private def issuedIds(commands: Vector[Command]): Vector[CommandId] = commands.collect {
-    case Command.CallModel(id, _, _) => id
+    case Command.CallModel(id, _, _, _) => id
     case Command.ExecuteTool(id, _) => id
   }
 
@@ -187,7 +216,7 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
     forAll(genAny) { obs =>
       stepsOf(obs).forall { case (before, _, t) =>
         val inFlight: Set[CommandId] = before.phase match
-          case Phase.AwaitingModel(cmd, _, _) => Set(cmd)
+          case Phase.AwaitingModel(cmd, _, _, _) => Set(cmd)
           case Phase.AwaitingTools(batch) => batch.collect { case BatchEntry.Executing(c, _) => c }.toSet
           case _ => Set.empty
         t.commands.forall {
@@ -211,7 +240,7 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
     forAll(genAny) { obs =>
       val trace = Machine.run(spec, obs)
       trace.state.isFinished ==> {
-        val ids = trace.commands.collect { case Command.CallModel(id, _, _) => id }
+        val ids = trace.commands.collect { case Command.CallModel(id, _, _, _) => id }
         trace.state.ledger.map(_.command) == ids
       }
     }
@@ -271,6 +300,72 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
     forAll(genAny) { obs =>
       val settled = Machine.run(spec, obs).state.lateSettlements.map(_.command)
       settled.distinct == settled
+    }
+
+  // ---- budgets (ADR-0006) ----
+
+  property("no emitted command exceeds an enforceable budget"):
+    forAll(genBudgetedRun) { (s, obs) =>
+      val b = s.budget
+      stepsOf(obs, s).forall { case (_, _, t) =>
+        t.state.modelCalls <= b.maxModelCalls &&
+        t.state.toolCalls <= b.maxToolCalls &&
+        t.commands.forall {
+          case Command.CallModel(_, request, _, cap) =>
+            val input = TokenEstimate.ofRequest(request)
+            (cap.forall(_ >= 1) && b.maxOutputTokensPerCall.forall(per => cap.exists(_ <= per)) &&
+            b.maxTotalTokens.forall(total => cap.exists(c => t.state.tokensCounted + input + c <= total)))
+          case _ => true
+        }
+      }
+    }
+
+  property("budget exhaustion is a normal Stopped outcome that issues no further work"):
+    forAll(genBudgetedRun) { (s, obs) =>
+      stepsOf(obs, s).forall { case (_, _, t) =>
+        t.state.outcome match
+          case Some(Outcome.Stopped(StopReason.BudgetExhausted(limit)))
+              if t.events.lastOption.exists(_.isInstanceOf[RunEvent.RunFinished]) =>
+            limit match
+              case BudgetLimit.WallTime => true
+              case _ =>
+                !t.commands.exists(c =>
+                  c.isInstanceOf[Command.CallModel] || c.isInstanceOf[Command.ExecuteTool]
+                )
+          case _ => true
+      }
+    }
+
+  property("a model call is refused only when a limit really leaves no room"):
+    forAll(genBudgetedRun) { (s, obs) =>
+      val b = s.budget
+      stepsOf(obs, s).forall { case (_, _, t) =>
+        t.state.outcome match
+          case Some(Outcome.Stopped(StopReason.BudgetExhausted(BudgetLimit.ModelCalls)))
+              if t.events.lastOption.exists(_.isInstanceOf[RunEvent.RunFinished]) =>
+            t.state.modelCalls == b.maxModelCalls
+          case Some(Outcome.Stopped(StopReason.BudgetExhausted(BudgetLimit.TotalTokens)))
+              if t.events.lastOption.exists(_.isInstanceOf[RunEvent.RunFinished]) =>
+            val request = ModelRequest(s.instructions, t.state.transcript, s.tools)
+            b.maxTotalTokens.exists(total =>
+              t.state.tokensCounted + TokenEstimate.ofRequest(request) >= total
+            )
+          case Some(Outcome.Stopped(StopReason.BudgetExhausted(BudgetLimit.ToolCalls)))
+              if t.events.lastOption.exists(_.isInstanceOf[RunEvent.RunFinished]) =>
+            t.state.transcript.lastOption.exists {
+              case Message.Assistant(_, calls) =>
+                calls.count(c => s.tool(c.name).isDefined) > b.maxToolCalls - t.state.toolCalls
+              case _ => false
+            }
+          case _ => true
+      }
+    }
+
+  test("the budgeted generator hits every enforceable limit"):
+    val outcomes =
+      Gen.listOfN(500, genBudgetedRun).sample.get.flatMap((s, obs) => Machine.run(s, obs).state.outcome)
+    BudgetLimit.values.foreach { limit =>
+      assert(outcomes.contains(Outcome.Stopped(StopReason.BudgetExhausted(limit))), s"never hit $limit")
     }
 
   test("the run generator reaches the interesting states (guards against a vacuous generator)"):

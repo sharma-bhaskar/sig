@@ -206,25 +206,32 @@ Neither cancellation nor a timeout can stop code that is uncancelable or does no
 Implementation note: Cats Effect `timeout` and `fiber.cancel` both wait for an uncancelable region to finish,
 so Sig must race `join` against a timer and start the cancellation in the background, not call them directly.
 
-## 7. Budgets: estimates, observations and enforceable limits (increment 3)
+## 7. Budgets: estimates, observations and enforceable limits (increment 3, implemented)
 
 | Quantity | Source | Trust | Used for |
 |---|---|---|---|
-| Estimate | Heuristic or provider count API, before a call | Approximate | Deciding whether to start a call |
+| Estimate | `TokenEstimate` in the machine (deterministic heuristic) | Approximate | Deciding whether to start a call; standing in for a missing report |
 | Observed usage | `usage` reported by the provider | Authoritative when present; missing if cancelled or omitted | Ledger, reporting |
 | Enforceable limit | The user's `Budget` | Exact for counts, bounded for time, best effort for tokens | Stopping the run |
 
 | Limit | Enforcement | Guarantee |
 |---|---|---|
 | `maxModelCalls` | Machine refuses `CallModel`; **every invocation counts, including retries** | Exact |
-| `maxToolCalls` | Machine refuses `ExecuteTool` | Exact |
+| `maxToolCalls` | Machine refuses a batch that does not fit, all or nothing | Exact |
 | `maxConcurrentTools` | Semaphore in the interpreter | Exact |
 | `deadline` | Timer sends `DeadlineReached` | The run finishes within deadline + `cancelGrace`; tools may outlive it (section 6) |
-| `maxOutputTokensPerCall` | Provider max-tokens parameter | Enforced by the provider |
-| `maxTotalTokens` | Refuse a call when observed + estimate exceeds it | Best effort; overshoot bounded by one call's estimate error, reported |
+| `maxOutputTokensPerCall` | `CallModel.maxOutputTokens`, passed to the provider | Enforced by the provider |
+| `maxTotalTokens` | Refuse a call unless counted + input estimate leaves room; cap its output at the room | Best effort; overshoot bounded by the input estimate's error, visible in the ledger |
 | Cost | Observed usage × price table | Reporting only |
 
-Ledger entries are `Observed(usage)`, `Estimated(usage)` or `Unreported`; the machine never mixes them.
+Ledger entries are `Observed(usage)` or `Estimated(usage)`; a missing report becomes an estimate, so it still
+counts, and stays labelled as one. Budget invariants, checked by property tests over random budgets:
+
+1. `modelCalls <= maxModelCalls` and `toolCalls <= maxToolCalls` after every transition.
+2. Every `CallModel` has `maxOutputTokens >= 1`, no more than the per-call limit, and
+   `tokensCounted + inputEstimate + maxOutputTokens <= maxTotalTokens` when it is issued.
+3. A run stopped by a budget issues no further `CallModel` or `ExecuteTool`, and is stopped only when the limit
+   really leaves no room.
 
 ## 8. Deterministic replay (increment 9)
 

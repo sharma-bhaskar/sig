@@ -30,8 +30,11 @@ final case class ModelRequest(
  * that the machine issues the same commands again.
  */
 enum Command:
-  /** Call the model. `attempt` starts at 1 and grows with retries of the same step. */
-  case CallModel(id: CommandId, request: ModelRequest, attempt: Int)
+  /**
+   * Call the model. `attempt` starts at 1 and grows with retries of the same step. `maxOutputTokens` is the
+   * output cap the provider must apply: the per-call limit, lowered to what remains of the token budget.
+   */
+  case CallModel(id: CommandId, request: ModelRequest, attempt: Int, maxOutputTokens: Option[Int])
 
   /** Execute a tool. Issued at most once per call id (ADR-0015). */
   case ExecuteTool(id: CommandId, call: ToolCall)

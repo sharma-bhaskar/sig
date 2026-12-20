@@ -115,21 +115,40 @@ object Machine:
           s"tool result for call '${id.value}' does not answer an earlier tool call"
       }
 
+  /**
+   * Issues the next model call, unless a budget forbids it (ADR-0006). Every call counts against
+   * `maxModelCalls`, retries included. With a token limit, the call is issued only if the tokens counted so
+   * far plus the estimate of this request leave room for at least one output token, and its output is capped
+   * at that room. Callers have nothing in flight when they call this.
+   */
   private def callModel(spec: AgentSpec, state: RunState, attempt: Int, newStep: Boolean): Transition =
-    val id = CommandId(state.nextCommandId)
-    val step = if newStep then state.step + 1 else state.step
-    val next = state.copy(
-      phase = Phase.AwaitingModel(id, attempt, PartialReply.empty),
-      step = step,
-      modelCalls = state.modelCalls + 1,
-      nextCommandId = state.nextCommandId + 1
-    )
-    val request = ModelRequest(spec.instructions, next.transcript, spec.tools)
-    Transition(
-      next,
-      Vector(Command.CallModel(id, request, attempt)),
-      Vector(RunEvent.ModelCallStarted(id, step, attempt))
-    )
+    val budget = spec.budget
+    val request = ModelRequest(spec.instructions, state.transcript, spec.tools)
+    val inputEstimate = TokenEstimate.ofRequest(request)
+    val room = budget.maxTotalTokens.map(_ - state.tokensCounted - inputEstimate)
+    if state.modelCalls >= budget.maxModelCalls then exhausted(spec, state, BudgetLimit.ModelCalls)
+    else if room.exists(_ < 1) then exhausted(spec, state, BudgetLimit.TotalTokens)
+    else
+      val cap = (room, budget.maxOutputTokensPerCall) match
+        case (Some(r), Some(per)) => Some(math.min(r, per.toLong).toInt)
+        case (Some(r), None) => Some(math.min(r, Int.MaxValue.toLong).toInt)
+        case (None, per) => per
+      val id = CommandId(state.nextCommandId)
+      val step = if newStep then state.step + 1 else state.step
+      val next = state.copy(
+        phase = Phase.AwaitingModel(id, attempt, inputEstimate, PartialReply.empty),
+        step = step,
+        modelCalls = state.modelCalls + 1,
+        nextCommandId = state.nextCommandId + 1
+      )
+      Transition(
+        next,
+        Vector(Command.CallModel(id, request, attempt, cap)),
+        Vector(RunEvent.ModelCallStarted(id, step, attempt))
+      )
+
+  private def exhausted(spec: AgentSpec, state: RunState, limit: BudgetLimit): Transition =
+    finish(spec, state, Outcome.Stopped(StopReason.BudgetExhausted(limit)), Vector.empty)
 
   private def modelCompleted(
       spec: AgentSpec,
@@ -137,7 +156,7 @@ object Machine:
       p: Phase.AwaitingModel,
       usage: Option[Usage]
   ): Transition =
-    val report = usage.fold(UsageReport.Unreported)(UsageReport.Observed(_))
+    val report = usage.fold(estimate(p))(UsageReport.Observed(_))
     val recorded = state.copy(ledger = state.ledger :+ LedgerEntry(p.command, report))
     val completed = RunEvent.ModelCallCompleted(p.command, report)
     val calls = p.partial.toolCalls
@@ -181,7 +200,7 @@ object Machine:
       p: Phase.AwaitingModel,
       error: ModelError
   ): Transition =
-    val recorded = state.copy(ledger = state.ledger :+ LedgerEntry(p.command, UsageReport.Unreported))
+    val recorded = state.copy(ledger = state.ledger :+ LedgerEntry(p.command, estimate(p)))
     retryOrFail(spec, recorded, p, RunError.ModelFailure(error, p.attempt), error.retryable)(retrying =>
       RunEvent.ModelCallFailed(p.command, error, retrying)
     )
@@ -201,12 +220,25 @@ object Machine:
 
   /**
    * Validates each requested call in the model's order; unknown tools are answered with an error, never run.
+   *
+   * The tool budget is all-or-nothing per batch: if the calls that would run exceed what remains of
+   * `maxToolCalls`, none of them runs and the run stops. The model planned the batch as a whole, and running
+   * part of it would leave effects the model never sees.
    */
   private def startBatch(spec: AgentSpec, state: RunState, calls: Vector[ToolCall]): Transition =
+    val runnable = calls.count(c => spec.tool(c.name).isDefined)
+    if runnable > spec.budget.maxToolCalls - state.toolCalls then
+      exhausted(spec, state, BudgetLimit.ToolCalls)
+    else runBatch(spec, state, calls)
+
+  private def unknownTool(call: ToolCall): String =
+    s"unknown tool '${call.name.value}'; the call was not executed"
+
+  private def runBatch(spec: AgentSpec, state: RunState, calls: Vector[ToolCall]): Transition =
     val init = (state, Vector.empty[BatchEntry], Vector.empty[Command], Vector.empty[RunEvent])
     val (next, batch, commands, events) = calls.foldLeft(init) { case ((s, batch, cmds, evs), call) =>
       if spec.tool(call.name).isEmpty then
-        val reason = s"unknown tool '${call.name.value}'; the call was not executed"
+        val reason = unknownTool(call)
         (
           s,
           batch :+ BatchEntry.Answered(call, ToolResultContent.Error(reason)),
@@ -279,7 +311,7 @@ object Machine:
    * Enters `Finished`, aborting exactly `inFlight`. The only place `RunFinished` is emitted.
    *
    * Callers that have just answered the work they were waiting for pass only what is still outstanding, so
-   * completed work is never aborted. An aborted model call gets an `Unreported` ledger entry. Every aborted
+   * completed work is never aborted. An aborted model call gets an `Estimated` ledger entry. Every aborted
    * tool becomes an unknown outcome: Sig cannot say whether its effect happened (ADR-0015).
    */
   private def finish(
@@ -288,9 +320,10 @@ object Machine:
       outcome: Outcome,
       inFlight: Vector[InFlight]
   ): Transition =
-    val abortedCalls = inFlight.collect { case InFlight.ModelCall(cmd) =>
-      LedgerEntry(cmd, UsageReport.Unreported)
-    }
+    val abortedCalls = state.phase match
+      case p: Phase.AwaitingModel if inFlight.contains(InFlight.ModelCall(p.command)) =>
+        Vector(LedgerEntry(p.command, estimate(p)))
+      case _ => Vector.empty
     val abortedTools = inFlight.collect { case InFlight.ToolExecution(cmd, call) =>
       UnknownOutcome(cmd, call, effectOf(spec, call), UnknownReason.AbortedInFlight)
     }
@@ -324,11 +357,15 @@ object Machine:
 
   // ---- helpers ----
 
+  /** Usage for a call the provider reported nothing about: the request estimate plus what was received. */
+  private def estimate(p: Phase.AwaitingModel): UsageReport =
+    UsageReport.Estimated(Usage(p.inputEstimate, TokenEstimate.ofReply(p.partial)))
+
   private def effectOf(spec: AgentSpec, call: ToolCall): ToolEffect =
     spec.tool(call.name).fold(ToolEffect.SideEffecting)(_.effect)
 
   private def inFlightOf(phase: Phase): Vector[InFlight] = phase match
-    case Phase.AwaitingModel(cmd, _, _) => Vector(InFlight.ModelCall(cmd))
+    case Phase.AwaitingModel(cmd, _, _, _) => Vector(InFlight.ModelCall(cmd))
     case Phase.AwaitingTools(batch) =>
       batch.collect { case BatchEntry.Executing(cmd, call) => InFlight.ToolExecution(cmd, call) }
     case _ => Vector.empty

@@ -19,25 +19,33 @@ package sig.model
 import scala.concurrent.duration.*
 
 /**
- * Limits for one run (ADR-0006). Enforcement starts in increment 3; increment 2 only records the counters.
+ * Limits for one run (ADR-0006). The machine enforces the counts and the token limit before it issues a
+ * command, so no command it emits can exceed them; the interpreter enforces concurrency and wall time.
  *
  * @param maxModelCalls
- *   every model invocation counts, including retries
+ *   every model invocation counts, including retries and rejected replies. At least 1.
  * @param maxToolCalls
- *   every tool execution counts; rejected calls do not, since nothing runs
+ *   every tool execution counts; calls answered without running (unknown tool, denied) do not. 0 forbids tool
+ *   execution: the first reply that wants to run a tool stops the run.
  * @param maxConcurrentTools
- *   enforced by the interpreter
+ *   enforced by the interpreter. At least 1.
  * @param deadline
  *   wall time for the whole run, enforced by the interpreter through a `DeadlineReached` observation
  * @param maxTotalTokens
- *   best effort; see ADR-0006
+ *   best effort (ADR-0006): a call is issued only if tokens already counted plus the estimate of its input
+ *   leave room for at least one output token, and its output is capped at the room left. A provider's real
+ *   input count can exceed Sig's estimate, so the observed total can overshoot by that estimation error.
+ * @param maxOutputTokensPerCall
+ *   the output cap passed to the provider on every call; providers enforce it. Must not exceed
+ *   `maxTotalTokens`.
  */
 final case class Budget(
     maxModelCalls: Int,
     maxToolCalls: Int,
     maxConcurrentTools: Int,
     deadline: FiniteDuration,
-    maxTotalTokens: Option[Long]
+    maxTotalTokens: Option[Long],
+    maxOutputTokensPerCall: Option[Int]
 )
 
 object Budget:
@@ -46,7 +54,8 @@ object Budget:
     maxToolCalls = 32,
     maxConcurrentTools = 4,
     deadline = 2.minutes,
-    maxTotalTokens = None
+    maxTotalTokens = None,
+    maxOutputTokensPerCall = None
   )
 
 /**
@@ -96,6 +105,14 @@ object AgentSpec:
       Option.when(budget.maxConcurrentTools < 1)("budget.maxConcurrentTools must be at least 1"),
       Option.when(budget.deadline <= Duration.Zero)("budget.deadline must be positive"),
       Option.when(budget.maxTotalTokens.exists(_ < 1))("budget.maxTotalTokens must be at least 1"),
+      Option.when(budget.maxOutputTokensPerCall.exists(_ < 1))(
+        "budget.maxOutputTokensPerCall must be at least 1"
+      ),
+      Option.when(
+        budget.maxOutputTokensPerCall.zip(budget.maxTotalTokens).exists((per, total) => per > total)
+      )(
+        "budget.maxOutputTokensPerCall must not exceed budget.maxTotalTokens"
+      ),
       Option.when(retry.maxAttemptsPerCall < 1)("retry.maxAttemptsPerCall must be at least 1")
     ).flatten
     Either.cond(problems.isEmpty, AgentSpec(instructions, tools, budget, retry), problems.mkString("; "))

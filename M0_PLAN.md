@@ -21,8 +21,11 @@ Refinements from the review:
 |---|---|---|
 | 0. Build skeleton | Done | Increment 0: build skeleton |
 | 1. Core data model | Done | Increment 1: core execution data model |
-| 2. Pure transition | Done, awaiting review | Increment 2: pure state transition function |
-| 3–10 | Not started; waits for the execution model review | |
+| 2. Pure transition | Done, reviewed | Increment 2: pure state transition function |
+| Review fixes | Done | Review fixes: unambiguous replies, frozen outcomes, preserved uncertainty |
+| 3. Budgets | Done | Increment 3: execution budgets in the machine |
+| 4. Policies and approval | In progress | |
+| 5–10 | Not started | |
 
 Deviations so far, each reflected in ARCHITECTURE.md:
 
@@ -31,6 +34,13 @@ Deviations so far, each reflected in ARCHITECTURE.md:
 - No Circe codec for `Command`: commands are derived, never stored. Added if replay divergence reports need it.
 - Input validation (non-empty; every tool result answers an earlier call) and reuse protection for call ids in
   the input were added in increment 2; the plan did not mention them.
+- Review fixes: a reply with ambiguous call ids is rejected whole (counts as a failed attempt); tools aborted
+  in flight become `Unknown(AbortedInFlight)`; `ToolSpec.onUnknown` makes halting configurable for read-only
+  tools; `StopReason.UnknownSideEffect` became `UnknownToolOutcome(call, effect, reason)`.
+- Increment 3: `UsageReport.Unreported` was removed in favour of `Estimated`, computed by the machine itself
+  (`TokenEstimate`) rather than passed in observations; `Budget.maxOutputTokensPerCall` and
+  `CallModel.maxOutputTokens` were added; the tool budget is all or nothing per batch; `maxToolCalls = 0` is
+  allowed.
 - `RunState` tracks `unknownOutcomes` and `lateSettlements` (instead of only post-finish settlements), because an
   unknown outcome can settle while the run is still going.
 

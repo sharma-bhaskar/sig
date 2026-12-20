@@ -80,8 +80,7 @@ object Generators:
   val genUsageReport: Gen[UsageReport] =
     Gen.oneOf(
       genUsage.map(UsageReport.Observed(_)),
-      genUsage.map(UsageReport.Estimated(_)),
-      Gen.const(UsageReport.Unreported)
+      genUsage.map(UsageReport.Estimated(_))
     )
 
   val genModelChunk: Gen[ModelChunk] =

@@ -35,7 +35,7 @@ class AgentSpecSuite extends munit.FunSuite:
     assert(AgentSpec.of(tools = Vector(tool(""))).isLeft)
 
   test("every invalid budget and retry field is reported at once"):
-    val bad = Budget(0, -1, 0, Duration.Zero, Some(0))
+    val bad = Budget(0, -1, 0, Duration.Zero, Some(0), Some(0))
     val Left(msg) = AgentSpec.of(budget = bad, retry = RetryPolicy(0)): @unchecked
     List(
       "maxModelCalls",
@@ -43,6 +43,7 @@ class AgentSpecSuite extends munit.FunSuite:
       "maxConcurrentTools",
       "deadline",
       "maxTotalTokens",
+      "maxOutputTokensPerCall",
       "maxAttemptsPerCall"
     )
       .foreach(field => assert(msg.contains(field), s"missing $field in: $msg"))

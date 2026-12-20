@@ -51,14 +51,23 @@ class TransitionSuite extends munit.FunSuite:
     )
     assertEquals(
       trace.commands,
-      Vector(Command.CallModel(cmd(1), ModelRequest(spec.instructions, hello, spec.tools), attempt = 1))
+      Vector(Command.CallModel(cmd(1), request(hello), attempt = 1, maxOutputTokens = None))
     )
     assertEquals(trace.state.transcript.last, Message.Assistant("It ships today.", Vector.empty))
     assertEquals(trace.state.ledger, Vector(LedgerEntry(cmd(1), UsageReport.Observed(usage))))
 
-  test("missing usage is recorded as unreported, never as zero"):
-    val trace = Machine.run(spec, Vector(Started(hello), ModelCompleted(cmd(1), None)))
-    assertEquals(trace.state.ledger, Vector(LedgerEntry(cmd(1), UsageReport.Unreported)))
+  test("missing usage is recorded as Sig's estimate, marked as an estimate, never as zero"):
+    val trace = Machine.run(
+      spec,
+      Vector(
+        Started(hello),
+        ModelChunkReceived(cmd(1), ModelChunk.Text("It ships today.")),
+        ModelCompleted(cmd(1), None)
+      )
+    )
+    val expected = estimated(hello, PartialReply("It ships today.", Vector.empty))
+    assertEquals(trace.state.ledger, Vector(LedgerEntry(cmd(1), expected)))
+    assert(expected.counted.inputTokens > 0 && expected.counted.outputTokens > 0)
 
   test("an empty conversation fails as invalid input without calling the model"):
     val trace = Machine.run(spec, Vector(Started(Vector.empty)))
@@ -160,7 +169,7 @@ class TransitionSuite extends munit.FunSuite:
     // The next model call is a new step and sees the full transcript.
     assertEquals(state.step, 2)
     ts.last.commands match
-      case Vector(Command.CallModel(id, request, 1)) =>
+      case Vector(Command.CallModel(id, request, 1, _)) =>
         assertEquals(id, cmd(4))
         assertEquals(request.messages, state.transcript)
       case other => fail(s"expected one CallModel, got $other")
@@ -251,11 +260,11 @@ class TransitionSuite extends munit.FunSuite:
     val (state, ts) = steps(Started(hello), ModelFailed(cmd(1), error))
     assertEquals(
       ts.last.commands,
-      Vector(Command.CallModel(cmd(2), ModelRequest(spec.instructions, hello, spec.tools), 2))
+      Vector(Command.CallModel(cmd(2), request(hello), 2, None))
     )
     assertEquals(ts.last.events.head, RunEvent.ModelCallFailed(cmd(1), error, retrying = true))
     assertEquals((state.step, state.modelCalls), (1, 2))
-    assertEquals(state.ledger, Vector(LedgerEntry(cmd(1), UsageReport.Unreported)))
+    assertEquals(state.ledger, Vector(LedgerEntry(cmd(1), estimated(hello))))
 
   test("partial output from a failed attempt is discarded before the retry"):
     val trace = Machine.run(
@@ -305,7 +314,7 @@ class TransitionSuite extends munit.FunSuite:
       UnknownOutcome(cmd(3), call("c2", refund), ToolEffect.SideEffecting, UnknownReason.AbortedInFlight)
     assertEquals(state.unresolvedSideEffects, Vector(unknown))
 
-  test("cancelling mid-stream aborts the model call and records its usage as unreported"):
+  test("cancelling mid-stream aborts the model call and records its usage as an estimate"):
     val (state, ts) = steps(
       Started(hello),
       ModelChunkReceived(cmd(1), ModelChunk.Text("Let me")),
@@ -313,7 +322,10 @@ class TransitionSuite extends munit.FunSuite:
     )
     assertEquals(state.outcome, Some(Outcome.Cancelled(CancelSource.ConsumerGone)))
     assertEquals(ts.last.commands, Vector(Command.Abort(Vector(cmd(1)))))
-    assertEquals(state.ledger, Vector(LedgerEntry(cmd(1), UsageReport.Unreported)))
+    assertEquals(
+      state.ledger,
+      Vector(LedgerEntry(cmd(1), estimated(hello, PartialReply("Let me", Vector.empty))))
+    )
 
   test("cancelling before the run starts finishes it with nothing to abort"):
     val (state, ts) = steps(CancelRequested(CancelSource.Caller))

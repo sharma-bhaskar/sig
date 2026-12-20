@@ -38,6 +38,14 @@ object Fixtures:
 
   val spec: AgentSpec = specWith(searchSpec, lookupSpec, refundSpec)
 
+  /** The request the machine sends for `messages` under `spec`. */
+  def request(messages: Vector[Message], s: AgentSpec = spec): ModelRequest =
+    ModelRequest(s.instructions, messages, s.tools)
+
+  /** The usage Sig records for a call the provider reported nothing about. */
+  def estimated(messages: Vector[Message], received: PartialReply = PartialReply.empty): UsageReport =
+    UsageReport.Estimated(Usage(TokenEstimate.ofRequest(request(messages)), TokenEstimate.ofReply(received)))
+
   val hello: Vector[Message] = Vector(Message.User("Where is order A-17?"))
 
   def call(id: String, name: ToolName, args: Json = Json.obj()): ToolCall = ToolCall(CallId(id), name, args)

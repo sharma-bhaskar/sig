@@ -60,7 +60,10 @@ final case class LateSettlement(command: CommandId, call: ToolCall, outcome: Too
 enum Phase:
   case NotStarted
 
-  case AwaitingModel(command: CommandId, attempt: Int, partial: PartialReply)
+  /**
+   * `inputEstimate` is Sig's estimate of the request's input tokens, used if the provider reports no usage.
+   */
+  case AwaitingModel(command: CommandId, attempt: Int, inputEstimate: Long, partial: PartialReply)
 
   /** Results are written to the transcript in the model's call order once every entry is answered. */
   case AwaitingTools(batch: Vector[BatchEntry])
@@ -112,6 +115,9 @@ final case class RunState(
   def outcome: Option[Outcome] = phase match
     case Phase.Finished(outcome, _) => Some(outcome)
     case _ => None
+
+  /** Tokens counted against the budget so far: observed figures where reported, estimates otherwise. */
+  def tokensCounted: Long = ledger.iterator.map(_.report.counted.total).sum
 
   /**
    * Side-effecting tools whose outcome is unknown and has not settled since: the effects a caller must check.

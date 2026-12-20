@@ -23,16 +23,25 @@ import JsonConfig.given
 final case class Usage(inputTokens: Long, outputTokens: Long) derives ConfiguredCodec:
   def total: Long = inputTokens + outputTokens
 
-/** Where a usage figure came from (ADR-0006). The three are never mixed or silently converted. */
+/**
+ * Where a usage figure came from (ADR-0006). The two are never mixed or silently converted: an estimate stays
+ * marked as one even after it is counted against a budget.
+ */
 enum UsageReport derives ConfiguredCodec:
   /** Reported by the provider after the call. */
   case Observed(usage: Usage)
 
-  /** Computed by Sig before or instead of a report. Increment 3. */
+  /**
+   * Computed by Sig because the provider reported nothing: the call was cancelled, failed, or the provider
+   * omits usage. Counted against token budgets like an observed figure, so missing reports cannot hide
+   * spending.
+   */
   case Estimated(usage: Usage)
 
-  /** The provider reported nothing, for example because the call was cancelled. */
-  case Unreported
+  /** The figure counted against budgets, whatever its source. */
+  def counted: Usage = this match
+    case Observed(u) => u
+    case Estimated(u) => u
 
 /** One model call's usage in the run's ledger. */
 final case class LedgerEntry(command: CommandId, report: UsageReport) derives ConfiguredCodec
