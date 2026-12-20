@@ -30,7 +30,13 @@ object Fixtures:
 
   val searchSpec: ToolSpec = ToolSpec.readOnly(search, "the search tool", schema)
   val lookupSpec: ToolSpec = ToolSpec.readOnly(lookup, "the lookup tool", schema)
-  val refundSpec: ToolSpec = ToolSpec.sideEffecting(refund, "the refund tool", schema)
+
+  /** Set to run automatically, so tests of execution semantics need no approval step. */
+  val refundSpec: ToolSpec =
+    ToolSpec.sideEffecting(refund, "the refund tool", schema).copy(policy = ToolPolicy.Auto)
+
+  /** The default for a side-effecting tool: requires approval. */
+  val guardedRefundSpec: ToolSpec = ToolSpec.sideEffecting(refund, "the refund tool", schema)
 
   def specWith(tools: ToolSpec*): AgentSpec = AgentSpec
     .of(instructions = Some("You are a support agent."), tools = tools.toVector, retry = RetryPolicy(2))

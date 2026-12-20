@@ -48,6 +48,21 @@ enum RunEvent derives ConfiguredCodec:
   /** The model asked for a tool the spec does not declare. It was not run; the model gets an error result. */
   case ToolCallRejected(call: ToolCall, reason: String)
 
+  /** The machine asked an approver about this call. */
+  case ApprovalRequested(command: CommandId, call: ToolCall)
+
+  /** The approver approved the call; `ExecuteTool` follows in the same transition. */
+  case ApprovalGranted(command: CommandId, call: ToolCall)
+
+  /** The call was denied, by its policy or by the approver, and will never run. */
+  case ToolDenied(call: ToolCall, reason: String)
+
+  /**
+   * An approval decision was not applied: it named no pending request, a request already decided, or a call
+   * other than the one requested. It authorizes nothing and changes nothing.
+   */
+  case ApprovalIgnored(command: CommandId, reason: String)
+
   /** The machine issued `ExecuteTool`. The tool has been requested, not necessarily started. */
   case ToolExecutionRequested(command: CommandId, call: ToolCall)
 

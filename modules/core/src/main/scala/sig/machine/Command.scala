@@ -36,8 +36,17 @@ enum Command:
    */
   case CallModel(id: CommandId, request: ModelRequest, attempt: Int, maxOutputTokens: Option[Int])
 
-  /** Execute a tool. Issued at most once per call id (ADR-0015). */
+  /**
+   * Execute a tool. Issued at most once per call id (ADR-0015), and for a tool that requires approval only
+   * after an approval of this exact call.
+   */
   case ExecuteTool(id: CommandId, call: ToolCall)
+
+  /**
+   * Ask an approver whether `call` may run. Answered by `Observation.ApprovalDecided` naming this id and this
+   * exact call. Executes nothing.
+   */
+  case RequestApproval(id: CommandId, call: ToolCall)
 
   /**
    * Stop in-flight work because the run has finished. Outcomes that arrive afterwards are still journalled.

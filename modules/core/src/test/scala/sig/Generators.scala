@@ -66,7 +66,8 @@ object Generators:
   val genToolResultContent: Gen[ToolResultContent] = Gen.oneOf(
     genJson.map(ToolResultContent.Output(_)),
     genText.map(ToolResultContent.Error(_)),
-    genUnknownReason.map(ToolResultContent.OutcomeUnknown(_))
+    genUnknownReason.map(ToolResultContent.OutcomeUnknown(_)),
+    genText.map(ToolResultContent.Denied(_))
   )
 
   val genMessage: Gen[Message] = Gen.oneOf(
@@ -96,6 +97,13 @@ object Generators:
     Gen.zip(genCommandId, Gen.option(genUsage)).map(Observation.ModelCompleted(_, _)),
     Gen.zip(genCommandId, genModelError).map(Observation.ModelFailed(_, _)),
     Gen.zip(genCommandId, genToolOutcome).map(Observation.ToolFinished(_, _)),
+    Gen
+      .zip(
+        genCommandId,
+        genToolCall,
+        Gen.oneOf(Gen.const(ApprovalDecision.Approved), genText.map(ApprovalDecision.Denied(_)))
+      )
+      .map(Observation.ApprovalDecided(_, _, _)),
     Gen.const(Observation.DeadlineReached),
     genCancelSource.map(Observation.CancelRequested(_))
   )
@@ -106,6 +114,7 @@ object Generators:
     Gen
       .zip(genToolCall, Gen.oneOf(ToolEffect.values.toSeq), genUnknownReason)
       .map((c, e, r) => Outcome.Stopped(StopReason.UnknownToolOutcome(c, e, r))),
+    Gen.zip(genToolCall, genText).map((c, r) => Outcome.Stopped(StopReason.ToolDenied(c, r))),
     Gen.zip(genText, Gen.choose(1, 5)).map((r, n) => Outcome.Failed(RunError.InvalidModelReply(r, n))),
     Gen.zip(genModelError, Gen.choose(1, 5)).map((e, n) => Outcome.Failed(RunError.ModelFailure(e, n))),
     genText.map(d => Outcome.Failed(RunError.InvalidInput(d))),
@@ -114,6 +123,10 @@ object Generators:
   )
 
   val genRunEvent: Gen[RunEvent] = Gen.oneOf(
+    Gen.zip(genCommandId, genToolCall).map(RunEvent.ApprovalRequested(_, _)),
+    Gen.zip(genCommandId, genToolCall).map(RunEvent.ApprovalGranted(_, _)),
+    Gen.zip(genToolCall, genText).map(RunEvent.ToolDenied(_, _)),
+    Gen.zip(genCommandId, genText).map(RunEvent.ApprovalIgnored(_, _)),
     Gen.choose(0, 5).map(RunEvent.RunStarted(_)),
     Gen.zip(genCommandId, Gen.choose(1, 9), Gen.choose(1, 3)).map(RunEvent.ModelCallStarted(_, _, _)),
     Gen.zip(genCommandId, genText).map(RunEvent.TextDelta(_, _)),

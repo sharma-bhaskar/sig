@@ -35,6 +35,11 @@ enum ModelChunk derives ConfiguredCodec:
  */
 final case class ModelError(message: String, retryable: Boolean) derives ConfiguredCodec
 
+/** An approver's answer to `Command.RequestApproval`. */
+enum ApprovalDecision derives ConfiguredCodec:
+  case Approved
+  case Denied(reason: String)
+
 /** Who asked for cancellation. */
 enum CancelSource derives ConfiguredCodec:
   case Caller, ConsumerGone, RuntimeShutdown
@@ -55,6 +60,12 @@ enum Observation derives ConfiguredCodec:
   case ModelFailed(command: CommandId, error: ModelError)
 
   case ToolFinished(command: CommandId, outcome: ToolOutcome)
+
+  /**
+   * An approver decided on a `RequestApproval`. `call` must be the exact call the request named (id, tool and
+   * arguments); a decision about anything else authorizes nothing.
+   */
+  case ApprovalDecided(command: CommandId, call: ToolCall, decision: ApprovalDecision)
 
   /** The run's wall-time budget elapsed. */
   case DeadlineReached

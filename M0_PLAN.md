@@ -24,7 +24,7 @@ Refinements from the review:
 | 2. Pure transition | Done, reviewed | Increment 2: pure state transition function |
 | Review fixes | Done | Review fixes: unambiguous replies, frozen outcomes, preserved uncertainty |
 | 3. Budgets | Done | Increment 3: execution budgets in the machine |
-| 4. Policies and approval | In progress | |
+| 4. Policies and approval | Done | Increment 4: tool policies and approval in the machine |
 | 5–10 | Not started | |
 
 Deviations so far, each reflected in ARCHITECTURE.md:
@@ -41,6 +41,10 @@ Deviations so far, each reflected in ARCHITECTURE.md:
   (`TokenEstimate`) rather than passed in observations; `Budget.maxOutputTokensPerCall` and
   `CallModel.maxOutputTokens` were added; the tool budget is all or nothing per batch; `maxToolCalls = 0` is
   allowed.
+- Increment 4: policy lives on `ToolSpec.policy`, denial behaviour on `AgentSpec.onDenial` (`DenialPolicy`)
+  rather than a `HaltOnDenial` policy value; decisions carry the exact call and are applied only on an exact
+  match; duplicate, stale and unexpected decisions are ignored with an event instead of failing the run; a
+  denied call is answered with a new `ToolResultContent.Denied`.
 - `RunState` tracks `unknownOutcomes` and `lateSettlements` (instead of only post-finish settlements), because an
   unknown outcome can settle while the run is still going.
 

@@ -28,8 +28,11 @@ enum ToolResultContent derives ConfiguredCodec:
   /** The tool returned this value. */
   case Output(value: Json)
 
-  /** The tool failed, or the call was rejected before execution (unknown tool, duplicate call id). */
+  /** The tool failed, or the call was rejected before execution (unknown tool). */
   case Error(message: String)
+
+  /** The call was not executed because it was denied, by the tool's policy or by the approver. */
+  case Denied(reason: String)
 
   /** Sig stopped waiting before the tool returned; whether its effect happened is unknown. */
   case OutcomeUnknown(reason: UnknownReason)

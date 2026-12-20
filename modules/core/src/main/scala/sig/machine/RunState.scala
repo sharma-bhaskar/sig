@@ -29,10 +29,13 @@ object PartialReply:
 
 /** A tool call in the current batch, in the model's call order. */
 enum BatchEntry:
+  /** Waiting for the approver to answer `RequestApproval(command, call)`. Nothing has been executed. */
+  case AwaitingApproval(command: CommandId, call: ToolCall)
+
   /** Sent for execution with `ExecuteTool(command, call)`. */
   case Executing(command: CommandId, call: ToolCall)
 
-  /** Answered without (further) execution: a result, an error, or an unknown outcome. */
+  /** Answered: a result, an error, a denial, or an unknown outcome. */
   case Answered(call: ToolCall, content: ToolResultContent)
 
   def call: ToolCall
@@ -41,6 +44,9 @@ enum BatchEntry:
 enum InFlight:
   case ModelCall(command: CommandId)
   case ToolExecution(command: CommandId, call: ToolCall)
+
+  /** An approval request still waiting for a decision. Aborting it executes nothing. */
+  case Approval(command: CommandId, call: ToolCall)
 
   def command: CommandId
 
@@ -55,6 +61,9 @@ final case class UnknownOutcome(command: CommandId, call: ToolCall, effect: Tool
  * only: it never resumes the run, never reaches the model, and never changes the terminal outcome.
  */
 final case class LateSettlement(command: CommandId, call: ToolCall, outcome: ToolOutcome)
+
+/** An approval decision the machine applied, for audit. Ignored decisions are not recorded here. */
+final case class ApprovalRecord(command: CommandId, call: ToolCall, decision: ApprovalDecision)
 
 /** Where the run is. */
 enum Phase:
@@ -91,6 +100,8 @@ enum Phase:
  *   tool call ids already present in the conversation. A reply reusing one is rejected, so a call id is sent
  *   for execution at most once per run. Used for membership only, never iterated, so hash ordering cannot
  *   affect determinism.
+ * @param approvals
+ *   approval decisions applied, in order
  * @param unknownOutcomes
  *   tools whose outcome became unknown, in the order it happened
  * @param lateSettlements
@@ -105,6 +116,7 @@ final case class RunState(
     nextCommandId: Long,
     knownCallIds: Set[CallId],
     ledger: Vector[LedgerEntry],
+    approvals: Vector[ApprovalRecord],
     unknownOutcomes: Vector[UnknownOutcome],
     lateSettlements: Vector[LateSettlement]
 ):
@@ -136,6 +148,7 @@ object RunState:
     nextCommandId = 1L,
     knownCallIds = Set.empty,
     ledger = Vector.empty,
+    approvals = Vector.empty,
     unknownOutcomes = Vector.empty,
     lateSettlements = Vector.empty
   )

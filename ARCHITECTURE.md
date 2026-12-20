@@ -58,59 +58,64 @@ Properties the transition function satisfies, each covered by tests:
    exactly-once external execution (ADR-0015).
 5. **Command ids are deterministic.** They come from a counter in the state, so replay reproduces them.
 6. **Deterministic.** Same spec and same observation sequence give the same transitions. State collections that
-   are iterated are ordered; the one set (`executedCallIds`) is used only for membership.
+   are iterated are ordered; the one set (`knownCallIds`) is used only for membership.
 7. **Valid input only, unambiguous transcripts.** The conversation must be non-empty, its call ids non-empty and
    unique, and every tool result must answer an earlier call. No transition ever adds an ambiguous call id.
 8. **Completed work is never aborted.** `Abort` names only commands still in flight when the run finishes, and
    every aborted tool becomes `Unknown(AbortedInFlight)`.
 9. **The terminal outcome is immutable.** After the finish, only settlement accounting can change.
+10. **Budgets hold.** No emitted command exceeds an enforceable budget (section 7).
+11. **Nothing unapproved runs.** A tool with policy `Deny` never gets `ExecuteTool`; a tool with policy
+    `RequireApproval` gets it only in the transition that applies an approval of the exact call its
+    `RequestApproval` named, at most once; a denied call never runs (section 11).
 
 ### 3.1 Phases and transitions
 
 ```text
 NotStarted
-  ├─ Started(valid input) ──────────────────► AwaitingModel(attempt 1) + CallModel
+  ├─ Started(valid input) ──────────────────► AwaitingModel(attempt 1) + CallModel   (if budgets allow)
   └─ Started(invalid input) ────────────────► Finished(Failed(InvalidInput))
-                                              (empty, or a tool result answering no earlier tool call)
-AwaitingModel(cmd, attempt, partial)
+                                              (empty, ambiguous call ids, or an orphan tool result)
+AwaitingModel(cmd, attempt, inputEstimate, partial)
   ├─ ModelChunk(cmd, Text | ToolCall) ──────► same phase, chunk appended + TextDelta / ToolCallReceived event
   ├─ ModelCompleted(cmd), ambiguous ids ───► rejected whole; retry as a failed attempt, or
   │                                           Finished(Failed(InvalidModelReply))
   ├─ ModelCompleted(cmd), no tool calls ────► Finished(Succeeded(text))
-  ├─ ModelCompleted(cmd), tool calls ───────► AwaitingTools + one ExecuteTool per valid call
-  │                                           (unknown tool: error result, never executed)
+  ├─ ModelCompleted(cmd), tool calls ───────► batch decided per call, in order:
+  │                                             unknown tool → error result
+  │                                             Deny → Denied result (or halt, below)
+  │                                             RequireApproval → RequestApproval
+  │                                             Auto → ExecuteTool
+  │                                           then: a Deny with halt policy → Finished(Stopped(ToolDenied));
+  │                                           runnable calls over the tool budget → Finished(Stopped(
+  │                                           BudgetExhausted(ToolCalls))); both before any command is issued
   ├─ ModelFailed(cmd, retryable) ───────────► AwaitingModel(attempt + 1) + CallModel, while attempts remain
   └─ ModelFailed(cmd, fatal or exhausted) ──► Finished(Failed(ModelFailure))
-AwaitingTools(pending, results)
-  ├─ ToolFinished(cmd, Succeeded | Failed) ─► record result; when none pending: AwaitingModel + CallModel
-  ├─ ToolFinished(cmd, Unknown), report ───► structured OutcomeUnknown result for the model; continue
-  └─ ToolFinished(cmd, Unknown), halt ─────► Finished(Stopped(UnknownToolOutcome)) + Abort(other pending)
-                                              (halt: always for side effects, optional for read-only)
+AwaitingTools(batch: Executing | AwaitingApproval | Answered, in call order)
+  ├─ ApprovalDecided(a, exact call, Approved) ► entry Executing + ExecuteTool
+  ├─ ApprovalDecided(a, exact call, Denied) ─► Denied result; or, with halt policy,
+  │                                           Finished(Stopped(ToolDenied)) + Abort(other pending)
+  ├─ ToolFinished(cmd, Succeeded | Failed) ─► record result
+  ├─ ToolFinished(cmd, Unknown), report ───► structured OutcomeUnknown result; continue
+  ├─ ToolFinished(cmd, Unknown), halt ─────► Finished(Stopped(UnknownToolOutcome)) + Abort(other pending)
+  │                                           (halt: always for side effects, optional for read-only)
+  └─ when nothing is Executing or AwaitingApproval: results to transcript in call order,
+                                              AwaitingModel + CallModel (if budgets allow)
 any non-terminal phase
+  ├─ ApprovalDecided that matches no pending request, or names another call, or repeats a decision
+  │                                         ► unchanged + ApprovalIgnored; authorizes nothing
   ├─ ToolFinished(cmd) for an unknown outcome► same phase; recorded once as a late settlement + ToolSettledLate
   ├─ DeadlineReached ───────────────────────► Finished(Stopped(BudgetExhausted(WallTime))) + Abort(in-flight)
   ├─ CancelRequested(source) ───────────────► Finished(Cancelled(source)) + Abort(in-flight)
   └─ anything else ─────────────────────────► Finished(Failed(ProtocolViolation)) + Abort(in-flight)
-Finished
-  └─ any observation ───────────────────────► outcome frozen; a late ToolFinished for an unknown outcome is
-                                              recorded once in lateSettlements (accounting only)
+Finished(outcome, aborted)
+  └─ any observation ───────────────────────► outcome frozen, no commands or events; a late ToolFinished for
+                                              an unknown outcome is recorded once in lateSettlements
 ```
 
-Budgets (increment 3) and approval (increment 4) add checks before `CallModel` and `ExecuteTool`.
-
-### 3.2 Outcomes
-
-```scala
-enum Outcome:
-  case Succeeded(text: String)          // typed output comes in M2
-  case Stopped(reason: StopReason)      // budget, unknown tool outcome, halting denial: expected
-  case Failed(error: RunError)          // model failure, protocol violation
-  case Cancelled(source: CancelSource)  // caller, consumer gone, runtime shutdown
-```
-
-`Finished(outcome, aborted)` is immutable. Each aborted tool is also recorded as `Unknown(AbortedInFlight)`, and
-`RunState.unresolvedSideEffects` lists the side effects whose status a caller must check. Late settlements are
-accounting only (ADR-0015).
+"If budgets allow": otherwise `Finished(Stopped(BudgetExhausted(ModelCalls | TotalTokens)))` with nothing in
+flight. In-flight work aborted at the finish is model calls, tool executions (each becomes
+`Unknown(AbortedInFlight)`) and approval requests (nothing ran, so nothing is unknown).
 
 ## 4. Effectful interpreter (design, increments 5–8)
 
@@ -264,7 +269,38 @@ machine depends only on Circe (for journal and event codecs); Cats Effect and FS
 - Credentials (M1+) are an opaque `Secret` type, redacted, with no encoder.
 - Journals contain prompts and tool outputs and are sensitive; redaction comes before any persistence.
 
-## 11. The corrected approval test (increment 4)
+## 11. Tool policies and approval (increment 4, implemented)
+
+Each tool has a `ToolPolicy`: `Auto`, `RequireApproval` or `Deny`. `ToolSpec.readOnly` defaults to `Auto`,
+`ToolSpec.sideEffecting` to `RequireApproval`. The spec's `DenialPolicy` decides what a denial does:
+`ReportToModel` (default) answers the call with a structured `Denied(reason)` result; `Halt` stops the run with
+`Stopped(ToolDenied(call, reason))`.
+
+Approval semantics, all in the pure machine:
+
+- **Correlation.** `RequestApproval(a, call)` names a command id and the exact call: id, tool and arguments.
+  `ApprovalDecided(a, call', decision)` is applied only if `a` is awaiting a decision **and** `call' == call`. The
+  call that then runs is the requested one, so an approval cannot be redirected to different arguments.
+- **Finality.** The first applied decision for a request is final and recorded in `RunState.approvals`.
+- **Duplicate, stale, unexpected.** A decision for a request already decided, for an id that is not a pending
+  request, or naming a different call is ignored: state unchanged, no commands, one `ApprovalIgnored` event.
+  Not a protocol violation: approvals come from people and external systems, and a repeated click must not
+  fail a run. After the finish, decisions are ignored silently, like everything else.
+- **Mixed batches.** Auto calls start at once while approval-required calls wait; denied and unknown calls are
+  answered at once. The batch completes when nothing is executing or awaiting approval, and results reach the
+  model in call order.
+- **Halting.** A policy `Deny` with `Halt` stops the run before any command of its batch is issued. An approver's
+  denial with `Halt` stops the run and aborts the rest of the batch.
+- **Cancellation and deadlines.** Pending approval requests are in-flight work: they are named in `Abort` and
+  listed in `Finished.aborted`. Nothing ran, so they are not unknown outcomes.
+- **Budgets.** Approval-required calls count towards the batch's all-or-nothing tool-budget check; `toolCalls`
+  grows only when `ExecuteTool` is issued.
+
+Property tests over specs with random policies check invariant 11 against adversarial approvers (tampered
+arguments, swapped requests, duplicates, stale and random decisions).
+
+### 11.1 The interpreter-level approval test (increment 6)
+
 
 The scripted model must request the write tool before the test can assert it was denied:
 

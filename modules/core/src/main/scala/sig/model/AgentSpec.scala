@@ -16,6 +16,8 @@
 
 package sig.model
 
+import io.circe.derivation.ConfiguredCodec
+import JsonConfig.given
 import scala.concurrent.duration.*
 
 /**
@@ -67,6 +69,14 @@ final case class RetryPolicy(maxAttemptsPerCall: Int)
 object RetryPolicy:
   val default: RetryPolicy = RetryPolicy(maxAttemptsPerCall = 3)
 
+/** What the run does when a tool call is denied, by its policy or by the approver (ADR-0013). */
+enum DenialPolicy derives ConfiguredCodec:
+  /** Tell the model the call was denied, as a structured result, and continue. */
+  case ReportToModel
+
+  /** Stop the run with `Stopped(ToolDenied)`. Nothing else from the batch starts. */
+  case Halt
+
 /**
  * The static configuration of an agent: everything the machine needs besides the observations.
  *
@@ -76,7 +86,8 @@ final case class AgentSpec private (
     instructions: Option[String],
     tools: Vector[ToolSpec],
     budget: Budget,
-    retry: RetryPolicy
+    retry: RetryPolicy,
+    onDenial: DenialPolicy
 ):
   private val byName: Map[ToolName, ToolSpec] = tools.iterator.map(t => t.name -> t).toMap
 
@@ -87,7 +98,8 @@ object AgentSpec:
       instructions: Option[String] = None,
       tools: Vector[ToolSpec] = Vector.empty,
       budget: Budget = Budget.default,
-      retry: RetryPolicy = RetryPolicy.default
+      retry: RetryPolicy = RetryPolicy.default,
+      onDenial: DenialPolicy = DenialPolicy.ReportToModel
   ): Either[String, AgentSpec] =
     val duplicates = tools.groupBy(_.name).collect { case (n, ts) if ts.size > 1 => n.value }.toVector.sorted
     val unsafeUnknown = tools.collect {
@@ -115,4 +127,8 @@ object AgentSpec:
       ),
       Option.when(retry.maxAttemptsPerCall < 1)("retry.maxAttemptsPerCall must be at least 1")
     ).flatten
-    Either.cond(problems.isEmpty, AgentSpec(instructions, tools, budget, retry), problems.mkString("; "))
+    Either.cond(
+      problems.isEmpty,
+      AgentSpec(instructions, tools, budget, retry, onDenial),
+      problems.mkString("; ")
+    )

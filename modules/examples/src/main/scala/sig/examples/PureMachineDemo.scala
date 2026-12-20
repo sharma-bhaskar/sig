@@ -44,6 +44,7 @@ object PureMachineDemo:
       instructions = Some("You are a support agent for ACME."),
       tools = Vector(
         ToolSpec.readOnly(lookup, "Look up an order", anyObject),
+        // Side-effecting: requires approval and halts on an unknown outcome by default.
         ToolSpec
           .sideEffecting(refund, "Refund an order", anyObject)
           .copy(cancellation = CancellationMode.Uninterruptible)
@@ -63,8 +64,15 @@ object PureMachineDemo:
     ModelChunkReceived(CommandId(1), ModelChunk.ToolCallChunk(refundCall)),
     ModelCompleted(CommandId(1), Some(Usage(inputTokens = 412, outputTokens = 61))),
     ToolFinished(CommandId(2), ToolOutcome.Succeeded(Json.obj("status" -> "delivered".asJson))),
-    ToolFinished(CommandId(3), ToolOutcome.Unknown(UnknownReason.TimedOut)),
-    ToolFinished(CommandId(3), ToolOutcome.Succeeded(Json.obj("refundId" -> "R-9001".asJson)))
+    // A decision about different arguments authorizes nothing; then the exact call is approved.
+    ApprovalDecided(
+      CommandId(3),
+      refundCall.copy(arguments = Json.obj("cents" -> 999999.asJson)),
+      ApprovalDecision.Approved
+    ),
+    ApprovalDecided(CommandId(3), refundCall, ApprovalDecision.Approved),
+    ToolFinished(CommandId(4), ToolOutcome.Unknown(UnknownReason.TimedOut)),
+    ToolFinished(CommandId(4), ToolOutcome.Succeeded(Json.obj("refundId" -> "R-9001".asJson)))
   )
 
   def main(args: Array[String]): Unit =

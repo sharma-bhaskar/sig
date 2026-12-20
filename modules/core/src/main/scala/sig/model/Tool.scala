@@ -41,6 +41,20 @@ enum UnknownOutcomePolicy derives ConfiguredCodec:
   case Halt
 
 /**
+ * Whether a tool may run when the model asks for it (ADR-0013). Checked by the machine before any command for
+ * the call is issued.
+ */
+enum ToolPolicy derives ConfiguredCodec:
+  /** Run as soon as the model asks. */
+  case Auto
+
+  /** Ask an approver first; run only after an approval for this exact call. */
+  case RequireApproval
+
+  /** Never run. The call is denied without asking anyone. */
+  case Deny
+
+/**
  * The static description of a tool, as the machine and the model see it. The executable body lives in the
  * interpreter layer. Build with [[ToolSpec.readOnly]] or [[ToolSpec.sideEffecting]] to get safe defaults.
  */
@@ -50,11 +64,12 @@ final case class ToolSpec(
     inputSchema: Json,
     effect: ToolEffect,
     cancellation: CancellationMode,
-    onUnknown: UnknownOutcomePolicy
+    onUnknown: UnknownOutcomePolicy,
+    policy: ToolPolicy
 ) derives ConfiguredCodec
 
 object ToolSpec:
-  /** Defaults: cooperative cancellation; an unknown outcome is reported to the model. */
+  /** Defaults: runs automatically; cooperative cancellation; an unknown outcome is reported to the model. */
   def readOnly(name: ToolName, description: String, inputSchema: Json): ToolSpec =
     ToolSpec(
       name,
@@ -62,10 +77,11 @@ object ToolSpec:
       inputSchema,
       ToolEffect.ReadOnly,
       CancellationMode.Cooperative,
-      UnknownOutcomePolicy.ReportToModel
+      UnknownOutcomePolicy.ReportToModel,
+      ToolPolicy.Auto
     )
 
-  /** Defaults: cooperative cancellation; an unknown outcome halts the run. */
+  /** Defaults: requires approval; cooperative cancellation; an unknown outcome halts the run. */
   def sideEffecting(name: ToolName, description: String, inputSchema: Json): ToolSpec =
     ToolSpec(
       name,
@@ -73,7 +89,8 @@ object ToolSpec:
       inputSchema,
       ToolEffect.SideEffecting,
       CancellationMode.Cooperative,
-      UnknownOutcomePolicy.Halt
+      UnknownOutcomePolicy.Halt,
+      ToolPolicy.RequireApproval
     )
 
 /**

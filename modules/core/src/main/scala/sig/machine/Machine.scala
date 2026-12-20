@@ -77,6 +77,9 @@ object Machine:
       case (p: Phase.AwaitingTools, Observation.ToolFinished(cmd, outcome)) if executing(p, cmd).isDefined =>
         toolFinished(spec, state, p, cmd, executing(p, cmd).get, outcome)
 
+      case (phase, Observation.ApprovalDecided(cmd, call, decision)) =>
+        approvalDecided(spec, state, phase, cmd, call, decision)
+
       case (phase, obs) =>
         val detail = s"${name(obs)} is not valid while ${name(phase)}"
         finish(spec, state, Outcome.Failed(RunError.ProtocolViolation(detail)))
@@ -148,7 +151,11 @@ object Machine:
       )
 
   private def exhausted(spec: AgentSpec, state: RunState, limit: BudgetLimit): Transition =
-    finish(spec, state, Outcome.Stopped(StopReason.BudgetExhausted(limit)), Vector.empty)
+    exhaustedBy(spec, state, StopReason.BudgetExhausted(limit))
+
+  /** Stops with nothing in flight: used before any command for the next step or batch is issued. */
+  private def exhaustedBy(spec: AgentSpec, state: RunState, reason: StopReason): Transition =
+    finish(spec, state, Outcome.Stopped(reason), Vector.empty)
 
   private def modelCompleted(
       spec: AgentSpec,
@@ -219,43 +226,156 @@ object Machine:
     else prependEvent(event(false), finish(spec, state, Outcome.Failed(error), Vector.empty))
 
   /**
-   * Validates each requested call in the model's order; unknown tools are answered with an error, never run.
+   * Decides what happens to each requested call, in the model's order (ADR-0013):
    *
-   * The tool budget is all-or-nothing per batch: if the calls that would run exceed what remains of
-   * `maxToolCalls`, none of them runs and the run stops. The model planned the batch as a whole, and running
-   * part of it would leave effects the model never sees.
+   *   - unknown tool: answered with an error, never run;
+   *   - policy `Deny`: denied, never run;
+   *   - policy `RequireApproval`: `RequestApproval`; runs only after an approval of this exact call;
+   *   - policy `Auto`: `ExecuteTool` now.
+   *
+   * Then, before any command is issued: if a call is denied and the denial policy is to halt, the run stops
+   * and nothing from the batch starts. The tool budget is all or nothing per batch: if the calls that may run
+   * (auto and approval-required) exceed what remains of `maxToolCalls`, none of them runs and the run stops.
+   * The model planned the batch as a whole, and running part of it would leave effects the model never sees.
    */
   private def startBatch(spec: AgentSpec, state: RunState, calls: Vector[ToolCall]): Transition =
-    val runnable = calls.count(c => spec.tool(c.name).isDefined)
-    if runnable > spec.budget.maxToolCalls - state.toolCalls then
+    val policies = calls.map(c => c -> spec.tool(c.name).map(_.policy))
+    val denied = policies.collect { case (c, Some(ToolPolicy.Deny)) => c }
+    val runnable = policies.count {
+      case (_, Some(ToolPolicy.Auto | ToolPolicy.RequireApproval)) => true
+      case _ => false
+    }
+    if spec.onDenial == DenialPolicy.Halt && denied.nonEmpty then
+      val events = denied.map(c => RunEvent.ToolDenied(c, deniedByPolicy(c)))
+      val stop = StopReason.ToolDenied(denied.head, deniedByPolicy(denied.head))
+      appendEvents(events, exhaustedBy(spec, state, stop))
+    else if runnable > spec.budget.maxToolCalls - state.toolCalls then
       exhausted(spec, state, BudgetLimit.ToolCalls)
-    else runBatch(spec, state, calls)
+    else runBatch(spec, state, policies)
 
   private def unknownTool(call: ToolCall): String =
     s"unknown tool '${call.name.value}'; the call was not executed"
 
-  private def runBatch(spec: AgentSpec, state: RunState, calls: Vector[ToolCall]): Transition =
+  private def deniedByPolicy(call: ToolCall): String =
+    s"tool '${call.name.value}' is not allowed to run (policy: deny)"
+
+  private def runBatch(
+      spec: AgentSpec,
+      state: RunState,
+      calls: Vector[(ToolCall, Option[ToolPolicy])]
+  ): Transition =
     val init = (state, Vector.empty[BatchEntry], Vector.empty[Command], Vector.empty[RunEvent])
-    val (next, batch, commands, events) = calls.foldLeft(init) { case ((s, batch, cmds, evs), call) =>
-      if spec.tool(call.name).isEmpty then
-        val reason = unknownTool(call)
-        (
-          s,
-          batch :+ BatchEntry.Answered(call, ToolResultContent.Error(reason)),
-          cmds,
-          evs :+ RunEvent.ToolCallRejected(call, reason)
-        )
-      else
+    val (next, batch, commands, events) = calls.foldLeft(init) {
+      case ((s, batch, cmds, evs), (call, policy)) =>
         val id = CommandId(s.nextCommandId)
-        (
-          s.copy(nextCommandId = s.nextCommandId + 1, toolCalls = s.toolCalls + 1),
-          batch :+ BatchEntry.Executing(id, call),
-          cmds :+ Command.ExecuteTool(id, call),
-          evs :+ RunEvent.ToolExecutionRequested(id, call)
-        )
+        policy match
+          case None =>
+            val reason = unknownTool(call)
+            (
+              s,
+              batch :+ BatchEntry.Answered(call, ToolResultContent.Error(reason)),
+              cmds,
+              evs :+ RunEvent.ToolCallRejected(call, reason)
+            )
+          case Some(ToolPolicy.Deny) =>
+            val reason = deniedByPolicy(call)
+            (
+              s,
+              batch :+ BatchEntry.Answered(call, ToolResultContent.Denied(reason)),
+              cmds,
+              evs :+ RunEvent.ToolDenied(call, reason)
+            )
+          case Some(ToolPolicy.RequireApproval) =>
+            (
+              s.copy(nextCommandId = s.nextCommandId + 1),
+              batch :+ BatchEntry.AwaitingApproval(id, call),
+              cmds :+ Command.RequestApproval(id, call),
+              evs :+ RunEvent.ApprovalRequested(id, call)
+            )
+          case Some(ToolPolicy.Auto) =>
+            (
+              s.copy(nextCommandId = s.nextCommandId + 1, toolCalls = s.toolCalls + 1),
+              batch :+ BatchEntry.Executing(id, call),
+              cmds :+ Command.ExecuteTool(id, call),
+              evs :+ RunEvent.ToolExecutionRequested(id, call)
+            )
     }
     if commands.isEmpty then appendEvents(events, completeBatch(spec, next, batch))
     else Transition(next.copy(phase = Phase.AwaitingTools(batch)), commands, events)
+
+  /**
+   * Applies an approver's decision, if it answers a pending `RequestApproval` with the exact call it named.
+   * Anything else is ignored with an `ApprovalIgnored` event and authorizes nothing: a decision for an
+   * unknown command, for a request already decided (duplicate or conflicting), or for a different call. The
+   * first applied decision for a request is final.
+   */
+  private def approvalDecided(
+      spec: AgentSpec,
+      state: RunState,
+      phase: Phase,
+      cmd: CommandId,
+      call: ToolCall,
+      decision: ApprovalDecision
+  ): Transition =
+    val pending = phase match
+      case p: Phase.AwaitingTools =>
+        p.batch.collectFirst { case BatchEntry.AwaitingApproval(`cmd`, c) => (p, c) }
+      case _ => None
+    pending match
+      case Some((p, requested)) if requested == call =>
+        val recorded = state.copy(approvals = state.approvals :+ ApprovalRecord(cmd, call, decision))
+        decision match
+          case ApprovalDecision.Approved =>
+            val id = CommandId(recorded.nextCommandId)
+            val batch = p.batch.map {
+              case BatchEntry.AwaitingApproval(`cmd`, c) => BatchEntry.Executing(id, c)
+              case e => e
+            }
+            Transition(
+              recorded.copy(
+                phase = Phase.AwaitingTools(batch),
+                nextCommandId = recorded.nextCommandId + 1,
+                toolCalls = recorded.toolCalls + 1
+              ),
+              Vector(Command.ExecuteTool(id, call)),
+              Vector(RunEvent.ApprovalGranted(cmd, call), RunEvent.ToolExecutionRequested(id, call))
+            )
+          case ApprovalDecision.Denied(reason) =>
+            val denied = RunEvent.ToolDenied(call, reason)
+            if spec.onDenial == DenialPolicy.Halt then
+              val stillPending = inFlightOf(p).filterNot(_.command == cmd)
+              prependEvent(
+                denied,
+                finish(spec, recorded, Outcome.Stopped(StopReason.ToolDenied(call, reason)), stillPending)
+              )
+            else
+              val batch = p.batch.map {
+                case BatchEntry.AwaitingApproval(`cmd`, c) =>
+                  BatchEntry.Answered(c, ToolResultContent.Denied(reason))
+                case e => e
+              }
+              prependEvent(
+                denied,
+                settleBatch(spec, recorded.copy(phase = Phase.AwaitingTools(batch)), batch)
+              )
+      case Some(_) =>
+        ignoreApproval(state, cmd, "the decision names a different call than the one requested")
+      case None if state.approvals.exists(_.command == cmd) =>
+        ignoreApproval(state, cmd, "the request was already decided")
+      case None =>
+        ignoreApproval(state, cmd, "no approval request with this id is awaiting a decision")
+
+  private def ignoreApproval(state: RunState, cmd: CommandId, reason: String): Transition =
+    Transition(state, Vector.empty, Vector(RunEvent.ApprovalIgnored(cmd, reason)))
+
+  /** Continues the batch: waits while anything is executing or awaiting approval, otherwise completes it. */
+  private def settleBatch(spec: AgentSpec, state: RunState, batch: Vector[BatchEntry]): Transition =
+    val outstanding = batch.exists {
+      case _: BatchEntry.Executing | _: BatchEntry.AwaitingApproval => true
+      case _ => false
+    }
+    if outstanding then Transition(state, Vector.empty, Vector.empty)
+    else completeBatch(spec, state, batch)
 
   private def toolFinished(
       spec: AgentSpec,
@@ -290,9 +410,7 @@ object Machine:
           case e => e
         }
         val recorded = state.copy(phase = Phase.AwaitingTools(batch), unknownOutcomes = unknowns)
-        if batch.exists(_.isInstanceOf[BatchEntry.Executing]) then
-          Transition(recorded, Vector.empty, Vector(finished))
-        else prependEvent(finished, completeBatch(spec, recorded, batch))
+        prependEvent(finished, settleBatch(spec, recorded, batch))
 
   /** Writes the batch's results to the transcript in the model's call order, then asks the model again. */
   private def completeBatch(spec: AgentSpec, state: RunState, batch: Vector[BatchEntry]): Transition =
@@ -367,7 +485,10 @@ object Machine:
   private def inFlightOf(phase: Phase): Vector[InFlight] = phase match
     case Phase.AwaitingModel(cmd, _, _, _) => Vector(InFlight.ModelCall(cmd))
     case Phase.AwaitingTools(batch) =>
-      batch.collect { case BatchEntry.Executing(cmd, call) => InFlight.ToolExecution(cmd, call) }
+      batch.collect {
+        case BatchEntry.Executing(cmd, call) => InFlight.ToolExecution(cmd, call)
+        case BatchEntry.AwaitingApproval(cmd, call) => InFlight.Approval(cmd, call)
+      }
     case _ => Vector.empty
 
   private def executing(p: Phase.AwaitingTools, cmd: CommandId): Option[ToolCall] =

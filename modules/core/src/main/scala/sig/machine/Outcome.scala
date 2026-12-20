@@ -34,6 +34,9 @@ enum StopReason derives ConfiguredCodec:
    */
   case UnknownToolOutcome(call: ToolCall, effect: ToolEffect, reason: UnknownReason)
 
+  /** A tool call was denied and the spec's denial policy is to halt. */
+  case ToolDenied(call: ToolCall, reason: String)
+
 /** A failure of the run itself. */
 enum RunError derives ConfiguredCodec:
   /** The model failed and no attempts remain, or the failure was not retryable. */
