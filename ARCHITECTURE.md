@@ -63,7 +63,9 @@ Properties the transition function satisfies, each covered by tests:
    unique, and every tool result must answer an earlier call. No transition ever adds an ambiguous call id.
 8. **Completed work is never aborted.** `Abort` names only commands still in flight when the run finishes, and
    every aborted tool becomes `Unknown(AbortedInFlight)`.
-9. **The terminal outcome is immutable.** After the finish, only settlement accounting can change.
+9. **The terminal outcome is immutable.** After the finish, only settlement accounting can change. The
+   transcript is a record of what happened and may end with unanswered tool calls; a provider-compatible
+   projection for continuation is separate and deferred (ADR-0017).
 10. **Budgets hold.** No emitted command exceeds an enforceable budget (section 7).
 11. **Nothing unapproved runs.** A tool with policy `Deny` never gets `ExecuteTool`; a tool with policy
     `RequireApproval` gets it only in the transition that applies an approval of the exact call its

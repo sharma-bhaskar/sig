@@ -44,8 +44,17 @@ This is **not** exactly-once external execution. Duplicates can still happen out
 - after a crash, a future durable executor that resumes a run must not re-issue in-flight side effects, which
   needs idempotency support from the tool.
 
-Exactly-once effects require idempotency keys honoured by the tool's backend. Sig will be able to supply a stable
-key per command (the command id within a run); using it is the tool's responsibility.
+Idempotency keys are the usual mitigation, and they are a downstream guarantee, not Sig's. Sig will be able to
+supply a stable key per command (run id plus command id); using it is the tool's responsibility. What a key buys
+depends on the downstream system:
+
+- **implementation:** whether it deduplicates at all, and atomically with applying the effect;
+- **scope:** what the key is unique within (an account, an endpoint, an API version), and whether a retry with
+  different arguments under the same key is rejected or silently treated as new;
+- **retention:** how long keys are remembered. A retry after the retention window is a new operation.
+
+So the strongest honest claim is: Sig issues each call id at most once per run; with idempotency keys, duplicate
+deliveries are deduplicated to the extent the downstream system's implementation, key scope and retention allow.
 
 ## Why
 - Retrying a payment whose first attempt timed out is how duplicate charges happen. Stopping is the safe default.

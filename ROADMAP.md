@@ -20,6 +20,8 @@ Not in V0: embeddings, retrieval, MCP, OpenTelemetry, persistence, multi-agent c
 - OpenTelemetry via otel4s, mapping run events to GenAI semantic-convention spans.
 - Journal persistence (Postgres), with format versioning and redaction hooks first.
 - Approval workflows that survive a process restart (requires the persisted journal).
+- Continuation API: start a run from a provider-compatible projection of a finished run, with reconciliation of
+  unresolved side effects first (ADR-0017).
 - Conversation store port.
 - Evaluation: replay-based regression suites and an assertion DSL. LLM-as-judge suites stay out of scope.
 - MCP client tools, if user demand confirms it.
