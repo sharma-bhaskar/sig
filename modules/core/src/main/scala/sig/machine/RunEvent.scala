@@ -26,7 +26,7 @@ import sig.model.JsonConfig.given
  * Delivery to a consumer is best effort (ADR-0016); the run's outcome is authoritative in its result, not in
  * whether [[RunEvent.RunFinished]] was received.
  */
-enum RunEvent derives ConfiguredCodec:
+enum RunEvent derives ConfiguredCodec, CanEqual:
   case RunStarted(messages: Int)
 
   /** The machine issued `CallModel`. `step` counts model turns from 1; `attempt` counts retries from 1. */

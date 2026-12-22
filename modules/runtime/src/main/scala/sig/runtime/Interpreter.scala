@@ -95,7 +95,7 @@ private[runtime] object Interpreter:
     /** A tool worker asks to start the body of `command`; the reply says whether the machine accepted it. */
     case StartRequest(command: CommandId, reply: Deferred[F, Boolean])
 
-  private enum Control:
+  private enum Control derives CanEqual:
     case Cancel(source: CancelSource)
     case Deadline
     case Crash(error: Throwable)
@@ -472,7 +472,7 @@ private[runtime] object Interpreter:
         _ <- channel.close
         drained <- drainInputs(finishedLoop)
         concluded <- stopBodies(drained)
-        result = RunResult(concluded.trace, concluded.journal)
+        result <- resultOf(concluded)
         _ <- finished.complete(Right(result))
         _ <-
           if concluded.state.abandonedRunning.isEmpty then settledResult.complete(Right(result)).void
@@ -484,6 +484,13 @@ private[runtime] object Interpreter:
                 host.keepers.supervise(keep(concluded) *> host.pendingSettlements.update(_ - token)).void
             }
       yield ()
+
+    /** The run's result; only reached once the machine has finished the run, so failing here is a bug. */
+    private def resultOf(l: Loop): F[RunResult] =
+      F.fromOption(
+        RunResult.finished(l.trace, l.journal),
+        IllegalStateException("the run has no outcome yet")
+      )
 
     /** Observations already queued when the run finished; start requests in the queue are refused. */
     private def drainInputs(current: Loop): F[Loop] =
@@ -553,7 +560,7 @@ private[runtime] object Interpreter:
           .evalScan(current)(recordAfterFinish)
           .compile
           .lastOrError
-          .flatMap(l => settledResult.complete(Right(RunResult(l.trace, l.journal))).void)
+          .flatMap(l => resultOf(l).flatMap(r => settledResult.complete(Right(r)).void))
       }
 
     private def terminationOf(
@@ -580,7 +587,7 @@ private[runtime] object Interpreter:
                   .flatTraverse(b => b.done.tryGet.flatMap(_.traverse(terminationOf(b, e, _))))
               )
               .flatMap(_.foldLeftM(l)(recordAfterFinish))
-              .flatMap(done => settledResult.complete(Right(RunResult(done.trace, done.journal))).void)
+              .flatMap(done => resultOf(done).flatMap(r => settledResult.complete(Right(r)).void))
           }
       }
 

@@ -19,7 +19,7 @@ package sig.machine
 import sig.model.*
 
 /** The folded result of running the machine over a sequence of observations. */
-final case class Trace(state: RunState, commands: Vector[Command], events: Vector[RunEvent])
+final case class Trace(state: RunState, commands: Vector[Command], events: Vector[RunEvent]) derives CanEqual
 
 /**
  * The pure agent state machine (ADR-0002).
@@ -43,7 +43,20 @@ object Machine:
 
   // ---- non-terminal phases ----
 
+  /** Matches a command id and yields what `find` knows about it. */
+  private final class Lookup[A](find: CommandId => Option[A]):
+    def unapply(cmd: CommandId): Option[(CommandId, A)] = find(cmd).map(cmd -> _)
+
+  private def batchOf(phase: Phase): Option[Phase.AwaitingTools] = phase match
+    case p: Phase.AwaitingTools => Some(p)
+    case _ => None
+
   private def active(spec: AgentSpec, state: RunState, phase: Phase, obs: Observation): Transition =
+    // A requested tool not yet started; a started tool; an abandoned execution; a running execution.
+    val requested = Lookup(cmd => batchOf(phase).flatMap(notYetStarted(_, cmd)))
+    val started = Lookup(cmd => batchOf(phase).flatMap(startedTool(_, cmd)))
+    val abandoned = Lookup(cmd => execution(state, cmd).filter(_.isAbandoned))
+    val running = Lookup(cmd => execution(state, cmd).filter(_.status == ExecutionStatus.Running))
     (phase, obs) match
       case (_, Observation.DeadlineReached) =>
         finish(spec, state, Outcome.Stopped(StopReason.BudgetExhausted(BudgetLimit.WallTime)))
@@ -52,8 +65,7 @@ object Machine:
         finish(spec, state, Outcome.Cancelled(source))
 
       // An abandoned tool has stopped: its slot is free, and a known outcome settles it late.
-      case (phase, Observation.ToolFinished(cmd, outcome)) if execution(state, cmd).exists(_.isAbandoned) =>
-        val e = execution(state, cmd).get
+      case (phase, Observation.ToolFinished(abandoned(cmd, e), outcome)) =>
         val recorded = terminate(state, cmd, outcome)
         val event = RunEvent.ToolTerminated(cmd, e.call, outcome)
         phase match
@@ -75,8 +87,7 @@ object Machine:
       case (p: Phase.AwaitingModel, Observation.ModelFailed(cmd, error)) if cmd == p.command =>
         modelFailed(spec, state, p, error)
 
-      case (p: Phase.AwaitingTools, Observation.ToolStarted(cmd)) if notYetStarted(p, cmd).isDefined =>
-        val call = notYetStarted(p, cmd).get
+      case (p: Phase.AwaitingTools, Observation.ToolStarted(requested(cmd, call))) =>
         val batch = p.batch.map {
           case BatchEntry.Executing(`cmd`, c, false) => BatchEntry.Executing(cmd, c, started = true)
           case e => e
@@ -88,21 +99,16 @@ object Machine:
           Vector(RunEvent.ToolExecutionStarted(cmd, call))
         )
 
-      case (p: Phase.AwaitingTools, Observation.ToolTimedOut(cmd))
-          if startedTool(p, cmd).isDefined && execution(state, cmd).exists(
-            _.status == ExecutionStatus.Running
-          ) =>
-        val call = startedTool(p, cmd).get
+      case (p: Phase.AwaitingTools, Observation.ToolTimedOut(started(cmd @ running(_, _), call))) =>
         Transition(
           withStatus(state, cmd, ExecutionStatus.CancelRequested(UnknownReason.TimedOut)),
           Vector.empty,
           Vector(RunEvent.ToolCancellationRequested(cmd, call, UnknownReason.TimedOut))
         )
 
-      case (p: Phase.AwaitingTools, Observation.ToolAbandoned(cmd)) if startedTool(p, cmd).isDefined =>
+      case (p: Phase.AwaitingTools, Observation.ToolAbandoned(started(cmd, call))) =>
         execution(state, cmd).map(_.status) match
           case Some(ExecutionStatus.CancelRequested(reason)) =>
-            val call = startedTool(p, cmd).get
             val recorded = withStatus(state, cmd, ExecutionStatus.Abandoned(reason))
             val outcome = ToolOutcome.Unknown(UnknownReason.Abandoned)
             outcomeOf(spec, recorded, p, cmd, call, outcome, RunEvent.ToolAbandoned(cmd, call))
@@ -113,9 +119,7 @@ object Machine:
               Outcome.Failed(RunError.ProtocolViolation("ToolAbandoned before any cancellation"))
             )
 
-      case (p: Phase.AwaitingTools, Observation.ToolPreparationFailed(cmd, reason))
-          if notYetStarted(p, cmd).isDefined =>
-        val call = notYetStarted(p, cmd).get
+      case (p: Phase.AwaitingTools, Observation.ToolPreparationFailed(requested(cmd, call), reason)) =>
         val batch = p.batch.map {
           case BatchEntry.Executing(`cmd`, c, false) =>
             BatchEntry.Answered(c, ToolResultContent.Error(reason))
@@ -125,9 +129,7 @@ object Machine:
         prependEvent(failed, settleBatch(spec, state.copy(phase = Phase.AwaitingTools(batch)), batch))
 
       // Only a started tool can finish: anything else is an impossible execution transition.
-      case (p: Phase.AwaitingTools, Observation.ToolFinished(cmd, outcome))
-          if startedTool(p, cmd).isDefined =>
-        val call = startedTool(p, cmd).get
+      case (p: Phase.AwaitingTools, Observation.ToolFinished(started(cmd, call), outcome)) =>
         val recorded = terminate(state, cmd, outcome)
         outcomeOf(spec, recorded, p, cmd, call, outcome, RunEvent.ToolFinished(cmd, call, outcome))
 
@@ -157,23 +159,37 @@ object Machine:
    * The conversation must be non-empty, its tool call ids unambiguous (non-empty and unique), and every tool
    * result must answer a tool call made earlier in it.
    */
+  /**
+   * The input must be a conversation Sig could have produced: every tool call answered immediately after its
+   * assistant message, once, in call order, under the call's tool name; no other tool results.
+   */
   private def invalidInput(input: Vector[Message]): Option[String] =
-    def answersEarlierCall(id: CallId, before: Vector[Message]): Boolean = before.exists {
-      case Message.Assistant(_, calls) => calls.exists(_.id == id)
-      case _ => false
-    }
     val callIds = input.collect { case Message.Assistant(_, calls) => calls.map(_.id) }.flatten
+    def answers(calls: Vector[ToolCall], after: Vector[Message]): Option[String] =
+      calls.zipWithIndex.iterator
+        .map((call, k) =>
+          after.lift(k) match
+            case Some(Message.ToolResult(id, name, _)) if id == call.id && name == call.name => None
+            case Some(_: Message.ToolResult) =>
+              Some(
+                s"tool call '${call.id.value}' must be answered next, in call order, under '${call.name.value}'"
+              )
+            case _ => Some(s"tool call '${call.id.value}' has no result")
+        )
+        .collectFirst { case Some(problem) => problem }
+    def check(rest: Vector[Message]): Option[String] = rest match
+      case Message.Assistant(_, calls) +: tail if calls.nonEmpty =>
+        answers(calls, tail).orElse(check(tail.drop(calls.size)))
+      case Message.ToolResult(id, _, _) +: _ =>
+        Some(s"tool result for call '${id.value}' does not answer an earlier tool call")
+      case _ +: tail => check(tail)
+      case _ => None
     if input.isEmpty then Some("the conversation is empty")
     else if callIds.exists(_.value.isEmpty) then Some("a tool call in the conversation has an empty id")
-    else if callIds.distinct.size != callIds.size then
-      Some(
-        s"tool call id '${callIds.diff(callIds.distinct).head.value}' is used more than once in the conversation"
-      )
     else
-      input.zipWithIndex.collectFirst {
-        case (Message.ToolResult(id, _, _), i) if !answersEarlierCall(id, input.take(i)) =>
-          s"tool result for call '${id.value}' does not answer an earlier tool call"
-      }
+      callIds.groupBy(identity).collectFirst { case (id, uses) if uses.size > 1 => id } match
+        case Some(id) => Some(s"tool call id '${id.value}' is used more than once in the conversation")
+        case None => check(input)
 
   /**
    * Issues the next model call, unless a budget forbids it (ADR-0006). Every call counts against
@@ -279,7 +295,7 @@ object Machine:
   )(event: Boolean => RunEvent): Transition =
     if retryable && p.attempt < spec.retry.maxAttemptsPerCall then
       val t = callModel(spec, state, p.attempt + 1, newStep = false)
-      prependEvent(event(t.commands.exists(_.isInstanceOf[Command.CallModel])), t)
+      prependEvent(event(t.commands.exists { case _: Command.CallModel => true; case _ => false }), t)
     else prependEvent(event(false), finish(spec, state, Outcome.Failed(error), Vector.empty))
 
   /**
@@ -351,7 +367,7 @@ object Machine:
             )
           // Issued now, in call order, while a slot is free; otherwise queued for the next free slot.
           case Some(ToolPolicy.Auto)
-              if batch.count(_.isInstanceOf[BatchEntry.Executing]) + s.abandonedRunning.size <
+              if executingIn(batch) + s.abandonedRunning.size <
                 spec.budget.maxConcurrentTools =>
             (
               s.copy(nextCommandId = s.nextCommandId + 1, toolCalls = s.toolCalls + 1),
@@ -388,8 +404,8 @@ object Machine:
     pending match
       case Some((p, requested)) if requested == call =>
         val recorded = state.copy(approvals = state.approvals :+ ApprovalRecord(cmd, call, result))
-        result match
-          case ApprovalResult.Decided(ApprovalDecision.Approved) =>
+        refusalOf(result, cmd, call) match
+          case None =>
             val batch = p.batch.map {
               case BatchEntry.AwaitingApproval(`cmd`, c) => BatchEntry.Queued(c)
               case e => e
@@ -398,21 +414,7 @@ object Machine:
               RunEvent.ApprovalGranted(cmd, call),
               settleBatch(spec, recorded.copy(phase = Phase.AwaitingTools(batch)), batch)
             )
-          case refusal =>
-            val (event, content, stop) = refusal match
-              case ApprovalResult.Unavailable(reason) =>
-                (
-                  RunEvent.ApprovalUnavailable(cmd, call, reason),
-                  ToolResultContent.ApprovalUnavailable(reason),
-                  StopReason.ApprovalUnavailable(call, reason)
-                )
-              case ApprovalResult.Decided(ApprovalDecision.Denied(reason)) =>
-                (
-                  RunEvent.ToolDenied(call, reason),
-                  ToolResultContent.Denied(reason),
-                  StopReason.ToolDenied(call, reason)
-                )
-              case ApprovalResult.Decided(ApprovalDecision.Approved) => sys.error("unreachable")
+          case Some(Refusal(event, content, stop)) =>
             if spec.onDenial == DenialPolicy.Halt then
               val stillPending = inFlightOf(p).filterNot(_.command == cmd)
               prependEvent(event, finish(spec, recorded, Outcome.Stopped(stop), stillPending))
@@ -441,7 +443,7 @@ object Machine:
    */
   private def settleBatch(spec: AgentSpec, state: RunState, batch: Vector[BatchEntry]): Transition =
     // Abandoned executions from this or earlier batches still occupy slots until they terminate.
-    val executing = batch.count(_.isInstanceOf[BatchEntry.Executing]) + state.abandonedRunning.size
+    val executing = executingIn(batch) + state.abandonedRunning.size
     val init = (state, Vector.empty[BatchEntry], Vector.empty[Command], Vector.empty[RunEvent], executing)
     val (next, filled, commands, events, _) = batch.foldLeft(init) {
       case ((s, b, cmds, evs, running), BatchEntry.Queued(call))
@@ -624,4 +626,32 @@ object Machine:
   private def appendEvents(events: Vector[RunEvent], t: Transition): Transition =
     t.copy(events = events ++ t.events)
 
-  private def name(value: Any): String = value.toString.takeWhile(_ != '(')
+  /** How a call that may not run is recorded, answered and, under the halt policy, stopped on. */
+  private final case class Refusal(event: RunEvent, content: ToolResultContent, stop: StopReason)
+
+  /** `None` for an approval: only a refusal has anything to record. */
+  private def refusalOf(result: ApprovalResult, cmd: CommandId, call: ToolCall): Option[Refusal] =
+    result match
+      case ApprovalResult.Decided(ApprovalDecision.Approved) => None
+      case ApprovalResult.Decided(ApprovalDecision.Denied(reason)) =>
+        Some(
+          Refusal(
+            RunEvent.ToolDenied(call, reason),
+            ToolResultContent.Denied(reason),
+            StopReason.ToolDenied(call, reason)
+          )
+        )
+      case ApprovalResult.Unavailable(reason) =>
+        Some(
+          Refusal(
+            RunEvent.ApprovalUnavailable(cmd, call, reason),
+            ToolResultContent.ApprovalUnavailable(reason),
+            StopReason.ApprovalUnavailable(call, reason)
+          )
+        )
+
+  private def executingIn(batch: Vector[BatchEntry]): Int =
+    batch.count { case _: BatchEntry.Executing => true; case _ => false }
+
+  /** The case name of an observation or phase, for protocol-violation messages. */
+  private def name(value: Observation | Phase): String = value.productPrefix

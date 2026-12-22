@@ -24,7 +24,7 @@ import sig.model.JsonConfig.given
  * A piece of a streamed model response. Each chunk is its own observation, so the journal keeps the order in
  * which chunks arrived relative to tool completions and cancel or deadline signals (ADR-0007).
  */
-enum ModelChunk derives ConfiguredCodec:
+enum ModelChunk derives ConfiguredCodec, CanEqual:
   case Text(delta: String)
 
   /** A complete tool call. Provider adapters assemble streamed argument fragments before emitting it. */
@@ -33,22 +33,22 @@ enum ModelChunk derives ConfiguredCodec:
 /**
  * Why a model call failed. `retryable` is the adapter's judgement (rate limits, overload, transient network).
  */
-final case class ModelError(message: String, retryable: Boolean) derives ConfiguredCodec
+final case class ModelError(message: String, retryable: Boolean) derives ConfiguredCodec, CanEqual
 
 /** An approver's answer to `Command.RequestApproval`. */
-enum ApprovalDecision derives ConfiguredCodec:
+enum ApprovalDecision derives ConfiguredCodec, CanEqual:
   case Approved
   case Denied(reason: String)
 
 /** Who asked for cancellation. */
-enum CancelSource derives ConfiguredCodec:
+enum CancelSource derives ConfiguredCodec, CanEqual:
   case Caller, ConsumerGone, RuntimeShutdown
 
 /**
  * A fact from outside the machine. The journal is the ordered sequence of observations; replaying it through
  * [[Machine]] reproduces the run (ADR-0003, ADR-0007).
  */
-enum Observation derives ConfiguredCodec:
+enum Observation derives ConfiguredCodec, CanEqual:
   /** The run begins with this conversation. */
   case Started(input: Vector[Message])
 

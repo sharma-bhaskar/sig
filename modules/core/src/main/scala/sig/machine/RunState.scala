@@ -19,7 +19,7 @@ package sig.machine
 import sig.model.*
 
 /** Text and tool calls received so far from the model call in flight. */
-final case class PartialReply(text: String, toolCalls: Vector[ToolCall]):
+final case class PartialReply(text: String, toolCalls: Vector[ToolCall]) derives CanEqual:
   def append(chunk: ModelChunk): PartialReply = chunk match
     case ModelChunk.Text(delta) => copy(text = text + delta)
     case ModelChunk.ToolCallChunk(call) => copy(toolCalls = toolCalls :+ call)
@@ -28,7 +28,7 @@ object PartialReply:
   val empty: PartialReply = PartialReply("", Vector.empty)
 
 /** A tool call in the current batch, in the model's call order. */
-enum BatchEntry:
+enum BatchEntry derives CanEqual:
   /** Waiting for the approver to answer `RequestApproval(command, call)`. Nothing has been executed. */
   case AwaitingApproval(command: CommandId, call: ToolCall)
 
@@ -50,7 +50,7 @@ enum BatchEntry:
   def call: ToolCall
 
 /** Work that was still in flight when the run finished, and was aborted. */
-enum InFlight:
+enum InFlight derives CanEqual:
   case ModelCall(command: CommandId)
 
   /** `started` false: the body never ran, so aborting it leaves nothing unknown. */
@@ -66,12 +66,13 @@ enum InFlight:
  * effect may or may not have happened.
  */
 final case class UnknownOutcome(command: CommandId, call: ToolCall, effect: ToolEffect, reason: UnknownReason)
+    derives CanEqual
 
 /**
  * The real outcome of a tool whose outcome was unknown, reported after Sig stopped waiting for it. Accounting
  * only: it never resumes the run, never reaches the model, and never changes the terminal outcome.
  */
-final case class LateSettlement(command: CommandId, call: ToolCall, outcome: ToolOutcome)
+final case class LateSettlement(command: CommandId, call: ToolCall, outcome: ToolOutcome) derives CanEqual
 
 /**
  * Where a started tool execution is in its lifecycle (ADR-0005). Moves only forwards:
@@ -80,7 +81,7 @@ final case class LateSettlement(command: CommandId, call: ToolCall, outcome: Too
  * Cancellation requested, cancellation completed and abandonment are different facts. A run that has finished
  * may still have executions that are not `Terminated`: the run ending does not mean its operations have.
  */
-enum ExecutionStatus:
+enum ExecutionStatus derives CanEqual:
   /** Started; Sig is waiting for it. */
   case Running
 
@@ -100,12 +101,18 @@ enum ExecutionStatus:
   case Terminated(outcome: ToolOutcome)
 
 /** One started tool execution and its lifecycle. */
-final case class Execution(command: CommandId, call: ToolCall, effect: ToolEffect, status: ExecutionStatus):
-  def isTerminated: Boolean = status.isInstanceOf[ExecutionStatus.Terminated]
-  def isAbandoned: Boolean = status.isInstanceOf[ExecutionStatus.Abandoned]
+final case class Execution(command: CommandId, call: ToolCall, effect: ToolEffect, status: ExecutionStatus)
+    derives CanEqual:
+  def isTerminated: Boolean = status match
+    case _: ExecutionStatus.Terminated => true
+    case _ => false
+
+  def isAbandoned: Boolean = status match
+    case _: ExecutionStatus.Abandoned => true
+    case _ => false
 
 /** How an approval request was resolved. */
-enum ApprovalResult:
+enum ApprovalResult derives CanEqual:
   /** An approver decided. */
   case Decided(decision: ApprovalDecision)
 
@@ -113,10 +120,10 @@ enum ApprovalResult:
   case Unavailable(reason: String)
 
 /** An approval resolution the machine applied, for audit. Ignored observations are not recorded here. */
-final case class ApprovalRecord(command: CommandId, call: ToolCall, result: ApprovalResult)
+final case class ApprovalRecord(command: CommandId, call: ToolCall, result: ApprovalResult) derives CanEqual
 
 /** Where the run is. */
-enum Phase:
+enum Phase derives CanEqual:
   case NotStarted
 
   /**
@@ -170,7 +177,7 @@ final case class RunState(
     unknownOutcomes: Vector[UnknownOutcome],
     lateSettlements: Vector[LateSettlement],
     executions: Vector[Execution]
-):
+) derives CanEqual:
   def isFinished: Boolean = phase match
     case _: Phase.Finished => true
     case _ => false
@@ -213,3 +220,4 @@ object RunState:
 
 /** The result of one transition: the next state, the commands to perform, and the events to publish. */
 final case class Transition(state: RunState, commands: Vector[Command], events: Vector[RunEvent])
+    derives CanEqual

@@ -28,7 +28,8 @@ Refinements from the review:
 | 5. Typed tools and scripted provider | Done | Increment 5: provider SPI, typed tools and the scripted model |
 | 6. Sequential interpreter | Done, reviewed | Increment 6: sequential Cats Effect interpreter |
 | Refinements, and 7. Parallel tools and timeouts | Done, reviewed | Increment 7: bounded parallel tools and per-tool timeouts |
-| 8. Cancellation, finalization and abandonment | Done, awaiting review | Increment 8: cancellation, finalization and abandonment |
+| 8. Cancellation, finalization and abandonment | Done, merged | Increment 8: cancellation, finalization and abandonment |
+| Type safety and quickstart | Done, awaiting review | Type safety: strict equality, typed validation errors; README quickstart |
 | 9–10 | Not started | |
 
 Deviations so far, each reflected in ARCHITECTURE.md:
@@ -58,6 +59,12 @@ Deviations so far, each reflected in ARCHITECTURE.md:
   operation is active); an uncancelable body therefore reports its real outcome when it finishes instead of
   "keeps running and settles later". That case needs abandonment and moves to increment 8. The timeout is
   `Tool.withTimeout`, runtime configuration, not part of `ToolSpec`.
+- After increment 8: the build compiles with `-language:strictEquality` (data types derive `CanEqual`;
+  functions, fibers and tools deliberately do not). Validation returns typed problems (`InvalidAgentSpec`,
+  `InvalidAgent`, `InvalidRuntimeConfig`) instead of strings. `RunResult` carries its outcome, so
+  `RunResult.outcome` is total, and the machine has no `Option.get`, `isInstanceOf` or unreachable branches.
+  A property test then found that a history with an unanswered or misnamed tool call was accepted as input;
+  the machine now rejects it.
 - Increment 8: the execution lifecycle (`Running`, `CancelRequested`, `Abandoned`, `Terminated`) is in the
   pure machine, driven by new `ToolTimedOut` and `ToolAbandoned` observations, rather than only in the
   interpreter. `ToolSettledLate` became `ToolTerminated`, plus `ToolCancellationRequested` and `ToolAbandoned`

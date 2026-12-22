@@ -87,6 +87,26 @@ class TransitionSuite extends munit.FunSuite:
       )
     )
 
+  test("a history must answer every tool call next, in call order, under its tool name"):
+    def call(id: String) = ToolCall(CallId(id), search, Json.obj())
+    def result(id: String, name: ToolName = search) =
+      Message.ToolResult(CallId(id), name, ToolResultContent.Output(Json.True))
+    val asked = Vector(Message.User("hi"), Message.Assistant("", Vector(call("d"), call("q"))))
+    def problem(input: Vector[Message]) = outcomeOf(Started(input)).collect {
+      case Outcome.Failed(RunError.InvalidInput(detail)) => detail
+    }
+    assertEquals(
+      problem(asked :+ result("q")),
+      Some("tool call 'd' must be answered next, in call order, under 'search'")
+    )
+    assertEquals(problem(asked :+ result("d")), Some("tool call 'q' has no result"))
+    assertEquals(problem(asked), Some("tool call 'd' has no result"))
+    assertEquals(
+      problem(asked ++ Vector(result("d"), result("q", lookup))),
+      Some("tool call 'q' must be answered next, in call order, under 'search'")
+    )
+    assertEquals(problem(asked ++ Vector(result("d"), result("q"), Message.User("thanks"))), None)
+
   test("a conversation with ambiguous tool call ids is invalid input"):
     val dup = Vector(
       Message.User("hi"),
@@ -575,7 +595,7 @@ class TransitionSuite extends munit.FunSuite:
   test("an abandoned execution keeps its slot, across batches, until it terminates"):
     val one = AgentSpec
       .of(tools = Vector(searchSpec), budget = Budget.default.copy(maxConcurrentTools = 1))
-      .fold(sys.error, identity)
+      .fold(e => throw e, identity)
     val (state, ts) = stepsWith(
       one,
       Started(hello),

@@ -40,7 +40,7 @@ object Fixtures:
 
   def specWith(tools: ToolSpec*): AgentSpec = AgentSpec
     .of(instructions = Some("You are a support agent."), tools = tools.toVector, retry = RetryPolicy(2))
-    .fold(e => sys.error(e), identity)
+    .fold(e => throw e, identity)
 
   val spec: AgentSpec = specWith(searchSpec, lookupSpec, refundSpec)
 

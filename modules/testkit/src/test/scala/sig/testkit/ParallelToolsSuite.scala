@@ -93,7 +93,7 @@ class ParallelToolsSuite extends CatsEffectSuite:
   ): Agent[IO] =
     Agent
       .of[IO](model, tools, approver, None, Budget.default.copy(maxConcurrentTools = maxConcurrent))
-      .fold(sys.error, identity)
+      .fold(e => throw e, identity)
 
   private def virtual[A](program: SigRuntime[IO] => IO[A]): IO[A] =
     TestControl.executeEmbed(SigRuntime.resource[IO]().use(program))

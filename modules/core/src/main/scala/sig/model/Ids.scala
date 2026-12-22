@@ -27,6 +27,7 @@ opaque type CommandId = Long
 object CommandId:
   def apply(value: Long): CommandId = value
   extension (id: CommandId) def value: Long = id
+  given CanEqual[CommandId, CommandId] = CanEqual.derived
   given Ordering[CommandId] = Ordering.Long
   given Codec[CommandId] = Codec.from(Decoder.decodeLong, Encoder.encodeLong)
 
@@ -38,6 +39,7 @@ opaque type CallId = String
 object CallId:
   def apply(value: String): CallId = value
   extension (id: CallId) def value: String = id
+  given CanEqual[CallId, CallId] = CanEqual.derived
   given Codec[CallId] = Codec.from(Decoder.decodeString, Encoder.encodeString)
 
 /** The name of a tool, as declared in the agent spec and as requested by the model. */
@@ -46,4 +48,5 @@ opaque type ToolName = String
 object ToolName:
   def apply(value: String): ToolName = value
   extension (name: ToolName) def value: String = name
+  given CanEqual[ToolName, ToolName] = CanEqual.derived
   given Codec[ToolName] = Codec.from(Decoder.decodeString, Encoder.encodeString)

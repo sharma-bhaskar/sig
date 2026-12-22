@@ -21,11 +21,11 @@ import io.circe.derivation.ConfiguredCodec
 import JsonConfig.given
 
 /** Whether a tool changes anything outside the run. Decides the safe defaults for its other policies. */
-enum ToolEffect derives ConfiguredCodec:
+enum ToolEffect derives ConfiguredCodec, CanEqual:
   case ReadOnly, SideEffecting
 
 /** How a tool responds to cancellation (ADR-0005). Used by the interpreter from increment 8. */
-enum CancellationMode derives ConfiguredCodec:
+enum CancellationMode derives ConfiguredCodec, CanEqual:
   /** Cancel and wait up to the grace period; then stop waiting and report the outcome as unknown. */
   case Cooperative
 
@@ -33,7 +33,7 @@ enum CancellationMode derives ConfiguredCodec:
   case Uninterruptible
 
 /** What the run does when a tool's outcome is unknown (ADR-0015). */
-enum UnknownOutcomePolicy derives ConfiguredCodec:
+enum UnknownOutcomePolicy derives ConfiguredCodec, CanEqual:
   /** Tell the model the outcome is unknown, as a structured result, and continue. Read-only tools only. */
   case ReportToModel
 
@@ -44,7 +44,7 @@ enum UnknownOutcomePolicy derives ConfiguredCodec:
  * Whether a tool may run when the model asks for it (ADR-0013). Checked by the machine before any command for
  * the call is issued.
  */
-enum ToolPolicy derives ConfiguredCodec:
+enum ToolPolicy derives ConfiguredCodec, CanEqual:
   /** Run as soon as the model asks. */
   case Auto
 
@@ -66,7 +66,8 @@ final case class ToolSpec(
     cancellation: CancellationMode,
     onUnknown: UnknownOutcomePolicy,
     policy: ToolPolicy
-) derives ConfiguredCodec
+) derives ConfiguredCodec,
+      CanEqual
 
 object ToolSpec:
   /** Defaults: runs automatically; cooperative cancellation; an unknown outcome is reported to the model. */
@@ -97,7 +98,7 @@ object ToolSpec:
  * Why Sig does not know a tool's outcome. In every case the effect may or may not have happened, and Sig
  * never repeats the call to find out (ADR-0015).
  */
-enum UnknownReason derives ConfiguredCodec:
+enum UnknownReason derives ConfiguredCodec, CanEqual:
   /**
    * The per-tool timeout elapsed, Sig asked the body to stop, and it stopped within the grace period without
    * an outcome of its own. A body that does not stop in time is `Abandoned`.
@@ -121,7 +122,7 @@ enum UnknownReason derives ConfiguredCodec:
   case FailedDuringExecution
 
 /** The result of executing a tool, as observed by the interpreter. */
-enum ToolOutcome derives ConfiguredCodec:
+enum ToolOutcome derives ConfiguredCodec, CanEqual:
   case Succeeded(output: Json)
 
   /**

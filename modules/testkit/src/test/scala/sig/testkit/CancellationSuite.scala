@@ -90,7 +90,7 @@ class CancellationSuite extends CatsEffectSuite:
         None,
         Budget.default.copy(maxConcurrentTools = maxConcurrent, deadline = deadline)
       )
-      .fold(sys.error, identity)
+      .fold(e => throw e, identity)
 
   private def virtual[A](config: RuntimeConfig = RuntimeConfig.default)(
       program: SigRuntime[IO] => IO[A]
@@ -237,7 +237,10 @@ class CancellationSuite extends CatsEffectSuite:
       .readOnly[IO, Job, Job]("work", "d", schema)(IO.pure)
       .withCancellation(CancellationMode.Uninterruptible)
       .withTimeout(1.second)
-    assert(Agent.of[IO](model, Vector(t)).left.exists(_.contains("uninterruptible")))
+    assertEquals(
+      Agent.of[IO](model, Vector(t)).left.map(_.problems),
+      Left(Vector(AgentProblem.TimeoutOnUninterruptible(Vector(ToolName("work")))))
+    )
 
   // ---- concurrency permits ----
 

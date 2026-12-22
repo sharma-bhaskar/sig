@@ -21,10 +21,10 @@ import sig.machine.*
 import sig.model.*
 
 /** What the machine asks a model for: the request and the output cap from `Command.CallModel`. */
-final case class ModelCall(request: ModelRequest, maxOutputTokens: Option[Int])
+final case class ModelCall(request: ModelRequest, maxOutputTokens: Option[Int]) derives CanEqual
 
 /** One element of a model's streamed response. */
-enum ModelStreamEvent:
+enum ModelStreamEvent derives CanEqual:
   case Chunk(chunk: ModelChunk)
 
   /** The response ended normally. `usage` is absent when the provider did not report it. */
@@ -86,4 +86,6 @@ object ModelObservations:
     case known: ModelCallException => known.error
     case other => ModelError(s"unexpected ${other.getClass.getName}: ${other.getMessage}", retryable = false)
 
-  private def isCompletion(obs: Observation): Boolean = obs.isInstanceOf[Observation.ModelCompleted]
+  private def isCompletion(obs: Observation): Boolean = obs match
+    case _: Observation.ModelCompleted => true
+    case _ => false

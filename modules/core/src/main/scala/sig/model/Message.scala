@@ -21,10 +21,10 @@ import io.circe.derivation.ConfiguredCodec
 import JsonConfig.given
 
 /** A tool invocation requested by the model. The arguments are untrusted JSON until a tool decodes them. */
-final case class ToolCall(id: CallId, name: ToolName, arguments: Json) derives ConfiguredCodec
+final case class ToolCall(id: CallId, name: ToolName, arguments: Json) derives ConfiguredCodec, CanEqual
 
 /** What the model is told about a tool call. */
-enum ToolResultContent derives ConfiguredCodec:
+enum ToolResultContent derives ConfiguredCodec, CanEqual:
   /** The tool returned this value. */
   case Output(value: Json)
 
@@ -41,7 +41,7 @@ enum ToolResultContent derives ConfiguredCodec:
   case OutcomeUnknown(reason: UnknownReason)
 
 /** A message in the conversation transcript. Provider-neutral; adapters translate it. */
-enum Message derives ConfiguredCodec:
+enum Message derives ConfiguredCodec, CanEqual:
   case User(text: String)
   case Assistant(text: String, toolCalls: Vector[ToolCall])
   case ToolResult(callId: CallId, toolName: ToolName, content: ToolResultContent)

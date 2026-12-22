@@ -83,9 +83,7 @@ object LiveRunDemo extends IOApp.Simple:
           .withChunkDelay(20.millis)
       )
       agent <- IO.fromEither(
-        Agent
-          .of[IO](model, tools(refunds), Some(approver), Some("You are a support agent for ACME."))
-          .leftMap(IllegalArgumentException(_))
+        Agent.of[IO](model, tools(refunds), Some(approver), Some("You are a support agent for ACME."))
       )
       _ <- IO.println("Live run: events as the consumer receives them\n")
       result <- runtime

@@ -56,7 +56,7 @@ class StartBoundarySuite extends CatsEffectSuite:
         )
         .withPolicy(ToolPolicy.Auto)
       val lookup = Tool.readOnly[IO, Q, String]("lookup", "d", Json.obj())(_ => IO.never)
-      val agent = Agent.of[IO](model(calls*), Vector(refund, lookup)).fold(sys.error, identity)
+      val agent = Agent.of[IO](model(calls*), Vector(refund, lookup)).fold(e => throw e, identity)
       Fixture(agent, refunds, refundStarted)
     }
 

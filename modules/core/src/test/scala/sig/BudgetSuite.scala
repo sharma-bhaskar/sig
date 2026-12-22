@@ -30,7 +30,7 @@ class BudgetSuite extends FunSuite:
 
   private def budgeted(f: Budget => Budget, attempts: Int = 3): AgentSpec = AgentSpec
     .of(tools = spec.tools, budget = f(Budget.default), retry = RetryPolicy(attempts))
-    .fold(sys.error, identity)
+    .fold(e => throw e, identity)
 
   private def stoppedBy(limit: BudgetLimit) = Some(Outcome.Stopped(StopReason.BudgetExhausted(limit)))
 
@@ -221,16 +221,24 @@ class BudgetSuite extends FunSuite:
   // ---- configuration ----
 
   test("invalid budgets are rejected: zero model calls, zero tokens, per-call cap above the total"):
-    def problems(f: Budget => Budget) = AgentSpec.of(budget = f(Budget.default)).left.toOption
-    assertEquals(problems(_.copy(maxModelCalls = 0)), Some("budget.maxModelCalls must be at least 1"))
-    assertEquals(problems(_.copy(maxToolCalls = -1)), Some("budget.maxToolCalls must not be negative"))
-    assertEquals(problems(_.copy(maxTotalTokens = Some(0))), Some("budget.maxTotalTokens must be at least 1"))
+    def problems(f: Budget => Budget) = AgentSpec.of(budget = f(Budget.default)).left.map(_.problems)
+    def outOfRange(setting: Setting, requirement: String) =
+      Left(Vector(SpecProblem.OutOfRange(setting, requirement)))
+    assertEquals(problems(_.copy(maxModelCalls = 0)), outOfRange(Setting.MaxModelCalls, "must be at least 1"))
+    assertEquals(
+      problems(_.copy(maxToolCalls = -1)),
+      outOfRange(Setting.MaxToolCalls, "must not be negative")
+    )
+    assertEquals(
+      problems(_.copy(maxTotalTokens = Some(0))),
+      outOfRange(Setting.MaxTotalTokens, "must be at least 1")
+    )
     assertEquals(
       problems(_.copy(maxOutputTokensPerCall = Some(0))),
-      Some("budget.maxOutputTokensPerCall must be at least 1")
+      outOfRange(Setting.MaxOutputTokensPerCall, "must be at least 1")
     )
     assertEquals(
       problems(_.copy(maxTotalTokens = Some(100), maxOutputTokensPerCall = Some(101))),
-      Some("budget.maxOutputTokensPerCall must not exceed budget.maxTotalTokens")
+      outOfRange(Setting.MaxOutputTokensPerCall, "must not exceed MaxTotalTokens")
     )
     assert(AgentSpec.of(budget = Budget.default.copy(maxToolCalls = 0)).isRight)

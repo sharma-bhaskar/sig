@@ -21,11 +21,11 @@ import sig.model.*
 import sig.model.JsonConfig.given
 
 /** The limit that stopped a run. */
-enum BudgetLimit derives ConfiguredCodec:
+enum BudgetLimit derives ConfiguredCodec, CanEqual:
   case ModelCalls, ToolCalls, TotalTokens, WallTime
 
 /** An expected reason to stop before success. Not an error. */
-enum StopReason derives ConfiguredCodec:
+enum StopReason derives ConfiguredCodec, CanEqual:
   case BudgetExhausted(limit: BudgetLimit)
 
   /**
@@ -41,7 +41,7 @@ enum StopReason derives ConfiguredCodec:
   case ApprovalUnavailable(call: ToolCall, reason: String)
 
 /** A failure of the run itself. */
-enum RunError derives ConfiguredCodec:
+enum RunError derives ConfiguredCodec, CanEqual:
   /** The model failed and no attempts remain, or the failure was not retryable. */
   case ModelFailure(error: ModelError, attempts: Int)
 
@@ -61,7 +61,7 @@ enum RunError derives ConfiguredCodec:
  * The terminal result of a run. Decided once by the transition that finishes the run and never changed
  * afterwards, whatever arrives later (late settlements are accounted separately in [[RunState]]).
  */
-enum Outcome derives ConfiguredCodec:
+enum Outcome derives ConfiguredCodec, CanEqual:
   /** The model produced a final answer. Typed outputs arrive in M2. */
   case Succeeded(text: String)
 

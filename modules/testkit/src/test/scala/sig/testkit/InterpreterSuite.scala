@@ -62,7 +62,9 @@ class InterpreterSuite extends CatsEffectSuite:
       approver: Option[Approver[IO]] = None,
       budget: Budget = Budget.default
   ): Agent[IO] =
-    Agent.of[IO](model, tools, approver, Some("You are a support agent."), budget).fold(sys.error, identity)
+    Agent
+      .of[IO](model, tools, approver, Some("You are a support agent."), budget)
+      .fold(e => throw e, identity)
 
   private val runtime = ResourceFunFixture(SigRuntime.resource[IO]())
 
@@ -424,4 +426,8 @@ class InterpreterSuite extends CatsEffectSuite:
         assert(second.left.exists(_.isInstanceOf[IllegalStateException]))
 
   runtime.test("the runtime rejects buffers smaller than one"): _ =>
-    SigRuntime.resource[IO](RuntimeConfig(0, 1)).use_.attempt.map(r => assert(r.isLeft))
+    SigRuntime.resource[IO](RuntimeConfig(0, 1)).use_.attempt.map {
+      case Left(InvalidRuntimeConfig(_, problems)) =>
+        assertEquals(problems, Vector(RuntimeConfigProblem.BufferBelowOne))
+      case other => fail(s"expected InvalidRuntimeConfig, got $other")
+    }
