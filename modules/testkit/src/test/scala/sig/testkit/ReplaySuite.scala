@@ -109,7 +109,7 @@ class ReplaySuite extends CatsEffectSuite:
       yield Recorded(a.spec, both._1, both._2, count)
     TestControl.executeEmbed(program)
 
-  private val seeds = (1L to 40L).toVector
+  private val seeds = (1L to 200L).toVector
 
   test("journals of generated runs replay to the identical trace, directly and from JSON"):
     seeds.traverse(record).map { runs =>
