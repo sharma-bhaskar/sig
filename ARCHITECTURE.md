@@ -100,20 +100,26 @@ AwaitingTools(batch: Queued | Executing | AwaitingApproval | Answered, in call o
   ├─ ApprovalUnavailable(a, exact call) ────► ApprovalUnavailable result (not a denial; nothing runs); or,
   │                                           with halt policy, Finished(Stopped(ApprovalUnavailable))
   ├─ ToolPreparationFailed(cmd), unstarted ─► error result; the body never ran (not an execution outcome)
-  ├─ ToolStarted(cmd), requested tool ─────► marked started + ToolExecutionStarted (the body may now run)
+  ├─ ToolStarted(cmd), requested tool ─────► marked started, Execution(Running) + ToolExecutionStarted
+  ├─ ToolTimedOut(cmd), running tool ──────► Execution CancelRequested(TimedOut) + ToolCancellationRequested
+  ├─ ToolAbandoned(cmd), cancel requested ─► Execution Abandoned; answered Unknown(Abandoned) (report or halt,
+  │                                           as for any unknown outcome) + ToolAbandoned; slot still held
   ├─ ToolFinished(cmd, Succeeded | Failed),
   │  started tool only ─────────────────────► record result
   ├─ ToolFinished(cmd, Unknown), report ───► structured OutcomeUnknown result; continue
   ├─ ToolFinished(cmd, Unknown), halt ─────► Finished(Stopped(UnknownToolOutcome)) + Abort(other pending)
   │                                           (halt: always for side effects, optional for read-only)
   ├─ after every change: Queued entries, in call order, get ExecuteTool while fewer than
-  │                       maxConcurrentTools are Executing (a slot is held until that tool's outcome)
+  │                       maxConcurrentTools are Executing or abandoned-and-running (a slot is held until
+  │                       the body terminates, even after its answer was given)
   └─ when every entry is Answered: results to transcript in call order,
                                               AwaitingModel + CallModel (if budgets allow)
 any non-terminal phase
   ├─ ApprovalDecided that matches no pending request, or names another call, or repeats a decision
   │                                         ► unchanged + ApprovalIgnored; authorizes nothing
-  ├─ ToolFinished(cmd) for an unknown outcome► same phase; recorded once as a late settlement + ToolSettledLate
+  ├─ ToolFinished(cmd) for an abandoned execution
+  │                                         ► same phase; Terminated (a late settlement if the outcome is
+  │                                           known) + ToolTerminated; the freed slot is filled
   ├─ impossible execution transitions ──────► Finished(Failed(ProtocolViolation)): a ToolFinished for a tool
   │                                           that never started, a ToolStarted after a preparation failure
   │                                           or a second start, a preparation failure after the start
@@ -121,8 +127,11 @@ any non-terminal phase
   ├─ CancelRequested(source) ───────────────► Finished(Cancelled(source)) + Abort(in-flight)
   └─ anything else ─────────────────────────► Finished(Failed(ProtocolViolation)) + Abort(in-flight)
 Finished(outcome, aborted)
-  └─ any observation ───────────────────────► outcome frozen, no commands or events; a late ToolFinished for
-                                              an unknown outcome is recorded once in lateSettlements
+  └─ any observation ───────────────────────► outcome frozen, no commands or events. Recorded only:
+                                              ToolAbandoned (cancel requested → Abandoned) and ToolFinished
+                                              (→ Terminated; a known outcome for a pending unknown is a
+                                              LateSettlement). The finish marks Running executions
+                                              CancelRequested(AbortedInFlight)
 ```
 
 "If budgets allow": otherwise `Finished(Stopped(BudgetExhausted(ModelCalls | TotalTokens)))` with nothing in
@@ -131,7 +140,7 @@ start the machine accepted becomes `Unknown(AbortedInFlight)`; a requested tool 
 approval request, ran nothing and leave nothing unknown. A `Queued` call was never issued: it is not aborted and
 never runs.
 
-## 4. Effectful interpreter (increments 6–7: implemented, with bounded parallel tools)
+## 4. Effectful interpreter (increments 6–8: implemented, with bounded parallel tools and abandonment)
 
 The interpreter performs the machine's commands and feeds their results back as observations. M0 ships the
 **live interpreter** (`sig.runtime.Interpreter`, used through `SigRuntime`); the **replay interpreter**, which feeds
@@ -165,7 +174,7 @@ Workers never touch the state. They send observations through a bounded input qu
 | Worker | Performs | Reports |
 |---|---|---|
 | Model fiber (one per `CallModel`) | `ChatModel.stream` via `ModelObservations` | chunks, then `ModelCompleted` or `ModelFailed` |
-| Tool launcher (one per `ExecuteTool`) | prepares the call, asks to start, runs the body in the runtime supervisor, applies the tool's timeout | `ToolPreparationFailed`, or a start request then `ToolFinished` |
+| Tool launcher (one per `ExecuteTool`) | prepares the call, takes a runtime permit, asks to start, runs the body in the runtime supervisor, applies the tool's timeout and grace period | `ToolPreparationFailed`, or a start request then `ToolFinished`; on a timeout `ToolTimedOut`, then `ToolFinished` or `ToolAbandoned` and later `ToolFinished` |
 | Approval worker | `RequestApproval`, one at a time | `ApprovalDecided`, or `ApprovalUnavailable` if the approver fails; the requested call attached |
 | Deadline timer | sleeps for `budget.deadline` | the control path |
 
@@ -258,11 +267,11 @@ exactly which calls ran when.
   exact call. Denied and unavailable calls are answered without running.
 - **Terminal decisions.** When the run finishes, no queued call is ever sent, in-flight launchers learn it
   through the start reply, and teardown cancels running bodies.
-- **Timeouts** (`Tool.withTimeout`). When the timeout elapses the launcher cancels the body and waits for it
-  to stop; the slot stays held meanwhile. If the body was cancelled, the outcome is `Unknown(TimedOut)`: for a
-  side-effecting tool that halts the run with the effect unresolved, and it is never retried. If the body
-  could not be interrupted and finished anyway, its real outcome is reported. Stopping waiting for a body that
-  will not stop (abandonment) is increment 8.
+- **Timeouts** (`Tool.withTimeout`). When the timeout elapses the launcher reports `ToolTimedOut`, asks the
+  body to stop, and waits up to `cancelGrace`. If the body stops, its outcome is reported (`Unknown(TimedOut)`
+  if it was cancelled; its real outcome if it finished anyway). If not, it is reported abandoned: the model
+  gets `Unknown(Abandoned)`, the slot stays held, and the body's eventual termination frees it (section 6).
+  An unknown side effect halts the run under the default policy and is never retried.
 
 ### 4.6 Failures
 
@@ -279,51 +288,131 @@ exactly which calls ran when.
 ## 5. Ownership and lifecycle
 
 Every resource has one owner, and every owner is a `Resource` or an FS2 scope. A Cats Effect fiber belongs to
-the `Supervisor` that started it; it cannot be moved to another supervisor later. The design follows from that.
+the `Supervisor` that started it; it cannot be moved to another supervisor later. The design follows from that
+(ADR-0004).
 
 | Resource | Owner | Released when |
 |---|---|---|
 | HTTP client pool (M1+) | `SigRuntime`, or the `Resource` that built the `ChatModel` | Application shutdown |
-| Tool body fibers | `SigRuntime`'s supervisor, started there from the beginning; the run holds only the fiber handles, by command id | Tool finishes; or its timeout or the run's teardown cancels it and waits (increments 6–7); with a grace period and abandonment from increment 8 |
-| Tool launchers (one per `ExecuteTool`) | The run-scoped supervisor | The tool's outcome is reported; or teardown cancels it (a launcher waiting for a timed-out body to stop waits with the teardown) |
+| Tool body fibers | `SigRuntime`'s tool supervisor, started there from the first instant; the run holds only handles, by command id | The body terminates. Sig asks it to stop on a timeout or the run's finish; the runtime's shutdown cancels it and waits for it |
+| Runtime body permits (`maxToolBodies`) | `SigRuntime`, shared by all runs | Taken before the start request; released by the body's own finalizer, or by the launcher if the body never started |
+| Keeper fibers (one per run finished with abandoned bodies) | `SigRuntime`'s keeper supervisor | Every abandoned body has terminated; or shutdown, after the tool bodies |
+| Tool launchers (one per `ExecuteTool`) | The run-scoped supervisor | The tool's termination or abandonment is reported; or the finish stops them |
 | Per-call tool resources | The tool body (`Resource.use` inside it) | The call ends or is cancelled |
 | Run: sequencer, approval worker, deadline timer, model fiber, queues, event channel | The `RunHandle` resource (a run-scoped supervisor) | The run finishes, or the handle is released |
 | Provider response stream | The model fiber (`ChatModel.stream` acquires inside the stream) | Response complete, error, or the fiber is cancelled |
 | `RunResult` | The caller | Plain data |
 
-Why tool fibers start in the runtime supervisor: if they started in a run-scoped supervisor, closing the run
+Why tool bodies start in the runtime supervisor: if they started in a run-scoped supervisor, closing the run
 scope would block on any tool that cannot be cancelled, and the run could not finish within `cancelGrace`.
-Starting them in the longer-lived supervisor lets the run stop waiting while the fiber stays owned. Increment 8
-begins with focused tests of these Cats Effect semantics before relying on them.
+Starting them in the longer-lived supervisor lets the run stop waiting while the fiber stays owned.
+`CatsEffectSemanticsSuite` pins every Cats Effect behaviour this relies on.
 
-Runtime shutdown releases its supervisor, which cancels its fibers and waits for them. A tool stuck in an
-uncancelable region therefore delays shutdown; this is documented as a risk, not hidden.
+```text
+  SigRuntime.resource            acquired ↓                    released ↑ (reverse order)
+  ├─ pending settlements         ──────────────────────────────  completes `settled` for keepers stopped early
+  ├─ keeper supervisor           ──────────────────────────────  stops keepers (they record what terminated)
+  ├─ tool supervisor             ──────────────────────────────  cancels every body, WAITS for each: unbounded
+  └─ body permits (Semaphore)
+       │
+       └─ RunHandle (per run)    run-scoped supervisor: sequencer, launchers, model fiber, approval, timer
+            result   completes at the finish (grace periods elapsed)
+            settled  completes when no execution of the run is left running (can be never)
+```
 
-## 6. Cancellation and timeouts: what is and is not guaranteed
+## 6. Cancellation, finalization and abandonment: what is and is not guaranteed
+
+### 6.1 The execution lifecycle (increment 8)
+
+Each accepted tool start becomes an `Execution` in the run's state (ADR-0018). Its status only moves forward,
+and each step is an observation, so the journal and replay record it:
+
+```text
+                ToolStarted
+                    │
+                    ▼
+               ┌─────────┐   ToolFinished (outcome)           ┌────────────────────┐
+               │ Running │───────────────────────────────────►│ Terminated(outcome)│
+               └────┬────┘                                    └────────────────────┘
+   ToolTimedOut,    │                                                ▲         ▲
+   or the run       ▼                                                │         │
+   finishing  ┌──────────────────────┐  ToolFinished (stopped        │         │
+              │ CancelRequested(why) │  within cancelGrace) ─────────┘         │
+              └──────────┬───────────┘                                         │
+                         │ ToolAbandoned (cancelGrace elapsed)                 │
+                         ▼                                                     │
+              ┌──────────────────────┐  ToolFinished, whenever the body        │
+              │ Abandoned(why)       │  actually terminates ───────────────────┘
+              └──────────────────────┘  (late; frees the slot; LateSettlement if the outcome is known)
+```
+
+- **Requested** is not **completed**: `CancelRequested` means Sig asked; the body may still be running and may
+  still have its effect. **Abandoned** means Sig stopped waiting: the operation is presumed live, keeps its
+  run-level slot and its runtime permit, and the model has been told `Unknown(Abandoned)`.
+- **Terminated** is the only status that frees a slot. Its outcome is the body's: for an abandoned or cancelled
+  execution it is recorded, never shown to the model, and never changes the run's outcome.
+
+### 6.2 The run's end and settlement
+
+```text
+ time ──────────────────────────────────────────────────────────────────────────────────────────►
+  cancel / deadline / final answer
+     │  machine finishes: outcome fixed; no command, event or tool start from here (RunFinished published)
+     │  interpreter: stop launchers, model stream, approval, timer; refuse queued start requests
+     │  ask each running cooperative body to stop  ── waits ≤ cancelGrace ──┐
+     │  (uninterruptible bodies: no cancel, wait without a bound)          │
+     │                                                                      ▼
+     │                                     record Terminated / Abandoned;  `result` completes
+     │                                                                      │
+     │                       keeper (runtime-owned): each abandoned body ───┼── terminates ──► record
+     │                                                                      │   (accounting only)
+     │                                                                      ▼
+     │                                                     no execution left running: `settled` completes
+```
+
+After the finish the machine only records: `ToolAbandoned` and `ToolFinished` update executions and the
+settlement record. The phase, transcript, outcome, commands and events do not change, and nothing restarts
+the run (property-tested, and end to end in `CancellationSuite`).
+
+### 6.3 Guarantees and non-guarantees
 
 Neither cancellation nor a timeout can stop code that is uncancelable or does not cooperate (`IO.blocking`,
-`uncancelable` regions, native calls). Sig guarantees only what it controls (ADR-0005):
+`uncancelable` regions, native calls, busy loops). Sig guarantees only what it controls (ADR-0005):
 
 **Guaranteed by Sig**
 
-1. After a cancel or deadline observation, the machine issues no new work, only `Abort` for in-flight commands.
-2. Sig-owned resources are finalized: model streams cancelled, timers stopped, the channel closed.
-3. Every in-flight tool fiber receives cancellation.
-4. Sig stops waiting for a cooperative tool after `cancelGrace` (default 5 s), and the run finishes.
-5. A per-tool timeout cancels the tool. Until increment 8 Sig then waits for it to stop, holding its slot, so
-   an uninterruptible body delays the outcome; from increment 8 Sig stops waiting after the grace period. The
-   result is `Unknown(TimedOut)` unless the body finished anyway.
+1. After a cancel or deadline observation, the machine issues no new work, only `Abort` for in-flight
+   commands; no queued call is sent and no tool body starts, even one already waiting for a permit.
+2. Sig-owned resources are finalized: model streams cancelled, timers stopped, the event channel closed, also
+   when nobody reads the events.
+3. Every running cooperative body is asked to stop. One that stops runs its own finalizers.
+4. `result` completes no later than the finish plus `cancelGrace`, unless an `Uninterruptible` tool is
+   running (it is always waited for).
+5. A body Sig stopped waiting for keeps its slot and its runtime permit until it terminates. Abandoned bodies
+   cannot exceed `maxConcurrentTools` within a run or `maxToolBodies` across runs.
+6. A late termination is recorded, never replaces the run's outcome, and never triggers a retry or a restart.
+   An unknown side effect is never automatically retried.
+
+**Not guaranteed, and not promised**
+
+- Sig cannot forcibly interrupt arbitrary code. Blocking, uncancelable or native code runs to its own end;
+  `IO.interruptible` is interrupted only if that code honours thread interruption.
+- A finished run does not mean its operations finished. Only `settled` says that, and it may never complete.
+- **Shutdown is not bounded.** `SigRuntime`'s release cancels every body and waits for each to terminate; a
+  body that never terminates makes shutdown never return. Sig does not walk away from fibers it owns.
+- A cancelled or abandoned side effect may have happened, partly or fully. Sig records `Unknown`; deciding what
+  happened is the application's reconciliation (ADR-0015).
+- A body that ignored cancellation still holds its permit: a runtime can be starved by such bodies. New calls
+  then wait (and may hit their run's deadline) rather than exceed the limit.
 
 **Depends on the tool**
 
 - A cooperative tool (`IO.sleep`, http4s calls, `IO.interruptible`) stops promptly when cancelled.
-- A non-cooperative tool keeps running after Sig stops waiting. Its outcome is `Unknown(Abandoned)` or
-  `Unknown(TimedOut)`; if it later finishes, that is recorded as a late settlement.
-- An `Uninterruptible` tool is never started after cancellation is requested and is awaited if running, so the
-  run's end is bounded only by that tool's own behaviour.
+- An `Uninterruptible` tool is never cancelled and cannot have a timeout; the run's end waits for it.
 
-Implementation note: Cats Effect `timeout` and `fiber.cancel` both wait for an uncancelable region to finish,
-so Sig must race `join` against a timer and start the cancellation in the background, not call them directly.
+Implementation note: Cats Effect `timeout`, `fiber.cancel`, and even `race(fiber.cancel, timer)` all wait for
+an uncancelable region to finish. Sig starts the cancellation in its own fiber and races the body's own
+termination signal against the grace timer.
 
 ## 7. Budgets: estimates, observations and enforceable limits (increment 3, implemented)
 

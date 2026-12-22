@@ -99,12 +99,15 @@ object ToolSpec:
  */
 enum UnknownReason derives ConfiguredCodec:
   /**
-   * The per-tool timeout elapsed and the body was cancelled part-way. Until increment 8 the interpreter waits
-   * for the body to stop before reporting this; from then, a body that does not stop is `Abandoned`.
+   * The per-tool timeout elapsed, Sig asked the body to stop, and it stopped within the grace period without
+   * an outcome of its own. A body that does not stop in time is `Abandoned`.
    */
   case TimedOut
 
-  /** The tool did not stop within the cancellation grace period and was left running. */
+  /**
+   * Sig asked the body to stop and stopped waiting after the grace period. The body is presumed still
+   * running: it keeps its concurrency slot and runtime permit, and its eventual termination is recorded.
+   */
   case Abandoned
 
   /** The run finished (cancelled, deadline, failure) while the tool was in flight, and Sig aborted it. */

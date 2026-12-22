@@ -73,6 +73,37 @@ final case class UnknownOutcome(command: CommandId, call: ToolCall, effect: Tool
  */
 final case class LateSettlement(command: CommandId, call: ToolCall, outcome: ToolOutcome)
 
+/**
+ * Where a started tool execution is in its lifecycle (ADR-0005). Moves only forwards:
+ * `Running → CancelRequested → Abandoned → Terminated`, and any state may go straight to `Terminated`.
+ *
+ * Cancellation requested, cancellation completed and abandonment are different facts. A run that has finished
+ * may still have executions that are not `Terminated`: the run ending does not mean its operations have.
+ */
+enum ExecutionStatus:
+  /** Started; Sig is waiting for it. */
+  case Running
+
+  /**
+   * Sig asked the body to stop: because its timeout elapsed (`TimedOut`) or because the run finished
+   * (`AbortedInFlight`). It may still be running; it still holds its execution slot.
+   */
+  case CancelRequested(reason: UnknownReason)
+
+  /**
+   * The cancellation grace period elapsed and the body had not stopped, so Sig stopped waiting for it. It may
+   * still be running, and it keeps holding its execution slot until it terminates.
+   */
+  case Abandoned(after: UnknownReason)
+
+  /** The body has stopped, with this outcome (an unknown outcome if it was cancelled part-way). */
+  case Terminated(outcome: ToolOutcome)
+
+/** One started tool execution and its lifecycle. */
+final case class Execution(command: CommandId, call: ToolCall, effect: ToolEffect, status: ExecutionStatus):
+  def isTerminated: Boolean = status.isInstanceOf[ExecutionStatus.Terminated]
+  def isAbandoned: Boolean = status.isInstanceOf[ExecutionStatus.Abandoned]
+
 /** How an approval request was resolved. */
 enum ApprovalResult:
   /** An approver decided. */
@@ -137,7 +168,8 @@ final case class RunState(
     ledger: Vector[LedgerEntry],
     approvals: Vector[ApprovalRecord],
     unknownOutcomes: Vector[UnknownOutcome],
-    lateSettlements: Vector[LateSettlement]
+    lateSettlements: Vector[LateSettlement],
+    executions: Vector[Execution]
 ):
   def isFinished: Boolean = phase match
     case _: Phase.Finished => true
@@ -149,6 +181,12 @@ final case class RunState(
 
   /** Tokens counted against the budget so far: observed figures where reported, estimates otherwise. */
   def tokensCounted: Long = ledger.iterator.map(_.report.counted.total).sum
+
+  /** Started executions whose body has not been seen to stop, whatever the run's phase. */
+  def unterminated: Vector[Execution] = executions.filterNot(_.isTerminated)
+
+  /** Executions Sig stopped waiting for that have not terminated. Each still holds an execution slot. */
+  def abandonedRunning: Vector[Execution] = executions.filter(_.isAbandoned)
 
   /**
    * Side-effecting tools whose outcome is unknown and has not settled since: the effects a caller must check.
@@ -169,7 +207,8 @@ object RunState:
     ledger = Vector.empty,
     approvals = Vector.empty,
     unknownOutcomes = Vector.empty,
-    lateSettlements = Vector.empty
+    lateSettlements = Vector.empty,
+    executions = Vector.empty
   )
 
 /** The result of one transition: the next state, the commands to perform, and the events to publish. */

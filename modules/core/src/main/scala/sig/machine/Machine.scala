@@ -51,13 +51,14 @@ object Machine:
       case (_, Observation.CancelRequested(source)) =>
         finish(spec, state, Outcome.Cancelled(source))
 
-      case (_, Observation.ToolFinished(cmd, outcome)) if pendingSettlement(state, cmd).isDefined =>
-        val call = pendingSettlement(state, cmd).get
-        Transition(
-          settle(state, cmd, call, outcome),
-          Vector.empty,
-          Vector(RunEvent.ToolSettledLate(cmd, call, outcome))
-        )
+      // An abandoned tool has stopped: its slot is free, and a known outcome settles it late.
+      case (phase, Observation.ToolFinished(cmd, outcome)) if execution(state, cmd).exists(_.isAbandoned) =>
+        val e = execution(state, cmd).get
+        val recorded = terminate(state, cmd, outcome)
+        val event = RunEvent.ToolTerminated(cmd, e.call, outcome)
+        phase match
+          case Phase.AwaitingTools(batch) => prependEvent(event, settleBatch(spec, recorded, batch))
+          case _ => Transition(recorded, Vector.empty, Vector(event))
 
       case (Phase.NotStarted, Observation.Started(input)) =>
         start(spec, state, input)
@@ -80,11 +81,37 @@ object Machine:
           case BatchEntry.Executing(`cmd`, c, false) => BatchEntry.Executing(cmd, c, started = true)
           case e => e
         }
+        val running = Execution(cmd, call, effectOf(spec, call), ExecutionStatus.Running)
         Transition(
-          state.copy(phase = Phase.AwaitingTools(batch)),
+          state.copy(phase = Phase.AwaitingTools(batch), executions = state.executions :+ running),
           Vector.empty,
           Vector(RunEvent.ToolExecutionStarted(cmd, call))
         )
+
+      case (p: Phase.AwaitingTools, Observation.ToolTimedOut(cmd))
+          if startedTool(p, cmd).isDefined && execution(state, cmd).exists(
+            _.status == ExecutionStatus.Running
+          ) =>
+        val call = startedTool(p, cmd).get
+        Transition(
+          withStatus(state, cmd, ExecutionStatus.CancelRequested(UnknownReason.TimedOut)),
+          Vector.empty,
+          Vector(RunEvent.ToolCancellationRequested(cmd, call, UnknownReason.TimedOut))
+        )
+
+      case (p: Phase.AwaitingTools, Observation.ToolAbandoned(cmd)) if startedTool(p, cmd).isDefined =>
+        execution(state, cmd).map(_.status) match
+          case Some(ExecutionStatus.CancelRequested(reason)) =>
+            val call = startedTool(p, cmd).get
+            val recorded = withStatus(state, cmd, ExecutionStatus.Abandoned(reason))
+            val outcome = ToolOutcome.Unknown(UnknownReason.Abandoned)
+            outcomeOf(spec, recorded, p, cmd, call, outcome, RunEvent.ToolAbandoned(cmd, call))
+          case _ =>
+            finish(
+              spec,
+              state,
+              Outcome.Failed(RunError.ProtocolViolation("ToolAbandoned before any cancellation"))
+            )
 
       case (p: Phase.AwaitingTools, Observation.ToolPreparationFailed(cmd, reason))
           if notYetStarted(p, cmd).isDefined =>
@@ -100,7 +127,9 @@ object Machine:
       // Only a started tool can finish: anything else is an impossible execution transition.
       case (p: Phase.AwaitingTools, Observation.ToolFinished(cmd, outcome))
           if startedTool(p, cmd).isDefined =>
-        toolFinished(spec, state, p, cmd, startedTool(p, cmd).get, outcome)
+        val call = startedTool(p, cmd).get
+        val recorded = terminate(state, cmd, outcome)
+        outcomeOf(spec, recorded, p, cmd, call, outcome, RunEvent.ToolFinished(cmd, call, outcome))
 
       case (phase, Observation.ApprovalDecided(cmd, call, decision)) =>
         approvalResolved(spec, state, phase, cmd, call, ApprovalResult.Decided(decision))
@@ -322,7 +351,8 @@ object Machine:
             )
           // Issued now, in call order, while a slot is free; otherwise queued for the next free slot.
           case Some(ToolPolicy.Auto)
-              if batch.count(_.isInstanceOf[BatchEntry.Executing]) < spec.budget.maxConcurrentTools =>
+              if batch.count(_.isInstanceOf[BatchEntry.Executing]) + s.abandonedRunning.size <
+                spec.budget.maxConcurrentTools =>
             (
               s.copy(nextCommandId = s.nextCommandId + 1, toolCalls = s.toolCalls + 1),
               batch :+ BatchEntry.Executing(id, call, started = false),
@@ -410,7 +440,8 @@ object Machine:
    * awaiting approval, and otherwise completes the batch. Expects `state.phase` to be `AwaitingTools(batch)`.
    */
   private def settleBatch(spec: AgentSpec, state: RunState, batch: Vector[BatchEntry]): Transition =
-    val executing = batch.count(_.isInstanceOf[BatchEntry.Executing])
+    // Abandoned executions from this or earlier batches still occupy slots until they terminate.
+    val executing = batch.count(_.isInstanceOf[BatchEntry.Executing]) + state.abandonedRunning.size
     val init = (state, Vector.empty[BatchEntry], Vector.empty[Command], Vector.empty[RunEvent], executing)
     val (next, filled, commands, events, _) = batch.foldLeft(init) {
       case ((s, b, cmds, evs, running), BatchEntry.Queued(call))
@@ -432,15 +463,19 @@ object Machine:
     if outstanding then Transition(next.copy(phase = Phase.AwaitingTools(filled)), commands, events)
     else completeBatch(spec, next, filled)
 
-  private def toolFinished(
+  /**
+   * Answers a started call with its outcome: the body's, or `Unknown(Abandoned)` when Sig stopped waiting.
+   * `finished` is the event that reports it.
+   */
+  private def outcomeOf(
       spec: AgentSpec,
       state: RunState,
       p: Phase.AwaitingTools,
       cmd: CommandId,
       call: ToolCall,
-      outcome: ToolOutcome
+      outcome: ToolOutcome,
+      finished: RunEvent
   ): Transition =
-    val finished = RunEvent.ToolFinished(cmd, call, outcome)
     val tool = spec.tool(call.name)
     val effect = tool.fold(ToolEffect.SideEffecting)(_.effect)
     val onUnknown = tool.fold(UnknownOutcomePolicy.Halt)(_.onUnknown)
@@ -501,26 +536,57 @@ object Machine:
     val abortedTools = inFlight.collect { case InFlight.ToolExecution(cmd, call, true) =>
       UnknownOutcome(cmd, call, effectOf(spec, call), UnknownReason.AbortedInFlight)
     }
+    val abortedIds = abortedTools.map(_.command).toSet
+    val executions = state.executions.map {
+      case e @ Execution(cmd, _, _, ExecutionStatus.Running) if abortedIds.contains(cmd) =>
+        e.copy(status = ExecutionStatus.CancelRequested(UnknownReason.AbortedInFlight))
+      case e => e
+    }
     val next = state.copy(
       phase = Phase.Finished(outcome, inFlight),
       ledger = state.ledger ++ abortedCalls,
-      unknownOutcomes = state.unknownOutcomes ++ abortedTools
+      unknownOutcomes = state.unknownOutcomes ++ abortedTools,
+      executions = executions
     )
     val abort = Option.when(inFlight.nonEmpty)(Command.Abort(inFlight.map(_.command))).toVector
     Transition(next, abort, Vector(RunEvent.RunFinished(outcome)))
 
   /**
-   * After the finish, the execution record is frozen: no commands, no events, same phase and outcome. The
-   * first real outcome of an unknown tool is still recorded in the settlement accounting.
+   * After the finish, the execution record is frozen: no commands, no events, same phase and outcome. Only
+   * the execution accounting can still change: an execution whose cancellation was requested may be abandoned
+   * or terminate, and an abandoned one may terminate; a known outcome of an unknown tool is recorded once as
+   * a late settlement.
    */
   private def afterFinish(state: RunState, obs: Observation): Transition =
-    obs match
-      case Observation.ToolFinished(cmd, outcome) if pendingSettlement(state, cmd).isDefined =>
-        Transition(settle(state, cmd, pendingSettlement(state, cmd).get, outcome), Vector.empty, Vector.empty)
-      case _ => Transition(state, Vector.empty, Vector.empty)
+    val next = obs match
+      case Observation.ToolAbandoned(cmd) =>
+        execution(state, cmd).map(_.status) match
+          case Some(ExecutionStatus.CancelRequested(reason)) =>
+            withStatus(state, cmd, ExecutionStatus.Abandoned(reason))
+          case _ => state
+      case Observation.ToolFinished(cmd, outcome) if execution(state, cmd).exists(!_.isTerminated) =>
+        terminate(state, cmd, outcome)
+      case _ => state
+    Transition(next, Vector.empty, Vector.empty)
 
-  private def settle(state: RunState, cmd: CommandId, call: ToolCall, outcome: ToolOutcome): RunState =
-    state.copy(lateSettlements = state.lateSettlements :+ LateSettlement(cmd, call, outcome))
+  /**
+   * Records that the body of `cmd` stopped. A known outcome (`Succeeded` or `Failed`) of a tool whose outcome
+   * was unknown is also its late settlement; an unknown one (cancelled part-way) settles nothing.
+   */
+  private def terminate(state: RunState, cmd: CommandId, outcome: ToolOutcome): RunState =
+    val terminated = withStatus(state, cmd, ExecutionStatus.Terminated(outcome))
+    (outcome, pendingSettlement(state, cmd)) match
+      case (_: ToolOutcome.Unknown, _) | (_, None) => terminated
+      case (_, Some(call)) =>
+        terminated.copy(lateSettlements = terminated.lateSettlements :+ LateSettlement(cmd, call, outcome))
+
+  private def execution(state: RunState, cmd: CommandId): Option[Execution] =
+    state.executions.find(_.command == cmd)
+
+  private def withStatus(state: RunState, cmd: CommandId, status: ExecutionStatus): RunState =
+    state.copy(executions =
+      state.executions.map(e => if e.command == cmd then e.copy(status = status) else e)
+    )
 
   /** An unknown tool outcome that has not settled yet. */
   private def pendingSettlement(state: RunState, cmd: CommandId): Option[ToolCall] =

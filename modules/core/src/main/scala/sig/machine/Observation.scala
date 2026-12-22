@@ -73,6 +73,20 @@ enum Observation derives ConfiguredCodec:
   case ToolPreparationFailed(command: CommandId, reason: String)
 
   /**
+   * The tool's timeout elapsed and the interpreter asked its body to stop. The body may still be running.
+   * Valid only for a started tool that is running.
+   */
+  case ToolTimedOut(command: CommandId)
+
+  /**
+   * Sig asked the body to stop and the cancellation grace period elapsed without it stopping, so Sig stopped
+   * waiting. Valid for a started tool whose cancellation was requested (by its timeout, or by the run
+   * finishing). The body may still be running and keeps its execution slot until a `ToolFinished` reports
+   * that it stopped.
+   */
+  case ToolAbandoned(command: CommandId)
+
+  /**
    * The outcome of executing the tool's body. Valid only for a tool whose start the machine accepted
    * (`ToolStarted`), and afterwards as a late settlement of an unknown outcome.
    */

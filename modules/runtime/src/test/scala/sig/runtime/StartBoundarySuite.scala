@@ -17,7 +17,6 @@
 package sig.runtime
 
 import cats.effect.{Deferred, IO, Ref}
-import cats.effect.std.Supervisor
 import cats.syntax.all.*
 import fs2.Stream
 import io.circe.{Codec, Json}
@@ -62,11 +61,7 @@ class StartBoundarySuite extends CatsEffectSuite:
     }
 
   private def run(f: Fixture, hooks: Interpreter.Hooks[IO])(act: RunHandle[IO] => IO[Unit]) =
-    Supervisor[IO](await = false).use { tools =>
-      Interpreter
-        .start(f.agent, hello, RuntimeConfig.default, tools, hooks)
-        .use(h => act(h) *> h.result.attempt)
-    }
+    SigRuntime.resource[IO]().use(_.startWith(f.agent, hello, hooks).use(h => act(h) *> h.result.attempt))
 
   private def noDispatchHook: Command => Option[IO[Unit]] = _ => None
 

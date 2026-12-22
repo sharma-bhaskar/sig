@@ -98,6 +98,8 @@ object Generators:
     Gen.zip(genCommandId, Gen.option(genUsage)).map(Observation.ModelCompleted(_, _)),
     Gen.zip(genCommandId, genModelError).map(Observation.ModelFailed(_, _)),
     genCommandId.map(Observation.ToolStarted(_)),
+    genCommandId.map(Observation.ToolTimedOut(_)),
+    genCommandId.map(Observation.ToolAbandoned(_)),
     Gen.zip(genCommandId, genText).map(Observation.ToolPreparationFailed(_, _)),
     Gen.zip(genCommandId, genToolCall, genText).map(Observation.ApprovalUnavailable(_, _, _)),
     Gen.zip(genCommandId, genToolOutcome).map(Observation.ToolFinished(_, _)),
@@ -145,7 +147,9 @@ object Generators:
     Gen.zip(genToolCall, genText).map(RunEvent.ToolCallRejected(_, _)),
     Gen.zip(genCommandId, genToolCall).map(RunEvent.ToolExecutionRequested(_, _)),
     Gen.zip(genCommandId, genToolCall, genToolOutcome).map(RunEvent.ToolFinished(_, _, _)),
-    Gen.zip(genCommandId, genToolCall, genToolOutcome).map(RunEvent.ToolSettledLate(_, _, _)),
+    Gen.zip(genCommandId, genToolCall, genToolOutcome).map(RunEvent.ToolTerminated(_, _, _)),
+    Gen.zip(genCommandId, genToolCall, genUnknownReason).map(RunEvent.ToolCancellationRequested(_, _, _)),
+    Gen.zip(genCommandId, genToolCall).map(RunEvent.ToolAbandoned(_, _)),
     genOutcome.map(RunEvent.RunFinished(_))
   )
 

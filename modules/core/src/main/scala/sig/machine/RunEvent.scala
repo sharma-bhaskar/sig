@@ -77,11 +77,21 @@ enum RunEvent derives ConfiguredCodec:
 
   case ToolFinished(command: CommandId, call: ToolCall, outcome: ToolOutcome)
 
+  /** The tool's timeout elapsed; Sig asked its body to stop. It may still be running. */
+  case ToolCancellationRequested(command: CommandId, call: ToolCall, reason: UnknownReason)
+
   /**
-   * A tool whose outcome was unknown has since finished. Emitted only while the run is still going; after it
-   * has finished, settlements are recorded in the state without events.
+   * The body did not stop within the grace period; Sig stopped waiting. The call's outcome is unknown, and
+   * the body may still be running: it keeps its execution slot.
    */
-  case ToolSettledLate(command: CommandId, call: ToolCall, outcome: ToolOutcome)
+  case ToolAbandoned(command: CommandId, call: ToolCall)
+
+  /**
+   * A tool Sig had stopped waiting for has stopped, which frees its slot. A known outcome is also recorded as
+   * a late settlement; it never reaches the model. Emitted only while the run is still going; after it has
+   * finished, terminations are recorded in the state without events.
+   */
+  case ToolTerminated(command: CommandId, call: ToolCall, outcome: ToolOutcome)
 
   /** Emitted exactly once, by the transition that finishes the run. */
   case RunFinished(outcome: Outcome)

@@ -22,3 +22,4 @@ Proposed (awaiting review), Accepted, Superseded. All are Proposed until the M0 
 | [0015](0015-unknown-side-effects.md) | Unknown side-effect outcomes are explicit and never repeated | Proposed |
 | [0016](0016-termination-vs-delivery.md) | Run termination is independent of event delivery | Proposed |
 | [0017](0017-transcript-vs-projection.md) | The execution transcript is a record; continuation uses a separate projection | Accepted (projection deferred) |
+| [0018](0018-execution-lifecycle.md) | Tool execution lifecycle, run-level slots and runtime-level permits | Proposed |

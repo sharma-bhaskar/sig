@@ -30,7 +30,9 @@ settlement). It is recorded in `RunState.lateSettlements` and appears in the jou
 - never reaches the model (in M0, even for read-only tools);
 - never changes the terminal outcome, the transcript, the counters or the ledger.
 
-While the run is active, a settlement also emits `ToolSettledLate` for observers; after the finish, no events.
+While the run is active, a termination of an abandoned execution emits `ToolTerminated` for observers; after
+the finish, no events. The execution's own lifecycle (requested, abandoned, terminated) is kept apart from
+these settlements (ADR-0018).
 
 ## What "never executed twice" does and does not mean
 The machine guarantees that **no call id is sent for execution more than once per run**: a reply that is

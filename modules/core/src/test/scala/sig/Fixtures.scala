@@ -61,9 +61,11 @@ object Fixtures:
   /**
    * Runs the machine over `observations` and returns the last state with every transition, for inspection.
    */
-  def steps(observations: Observation*): (RunState, Vector[Transition]) =
+  def steps(observations: Observation*): (RunState, Vector[Transition]) = stepsWith(spec, observations*)
+
+  def stepsWith(s: AgentSpec, observations: Observation*): (RunState, Vector[Transition]) =
     observations.foldLeft((RunState.initial, Vector.empty[Transition])) { case ((state, acc), obs) =>
-      val t = Machine.transition(spec, state, obs)
+      val t = Machine.transition(s, state, obs)
       (t.state, acc :+ t)
     }
 
