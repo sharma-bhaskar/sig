@@ -60,7 +60,9 @@ Properties the transition function satisfies, each covered by tests:
 6. **Deterministic.** Same spec and same observation sequence give the same transitions. State collections that
    are iterated are ordered; the one set (`knownCallIds`) is used only for membership.
 7. **Valid input only, unambiguous transcripts.** The conversation must be non-empty, its call ids non-empty and
-   unique, and every tool result must answer an earlier call. No transition ever adds an ambiguous call id.
+   unique, and every tool call answered immediately after its assistant message, once, in call order and under
+   its tool name, with no other tool results (the shape Sig itself produces, and providers require). No
+   transition ever adds an ambiguous call id.
 8. **Completed work is never aborted.** `Abort` names only commands still in flight when the run finishes, and
    every aborted tool becomes `Unknown(AbortedInFlight)`.
 9. **The terminal outcome is immutable.** After the finish, only settlement accounting can change. The

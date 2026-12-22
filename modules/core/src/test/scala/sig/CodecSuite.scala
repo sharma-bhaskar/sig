@@ -32,8 +32,8 @@ class CodecSuite extends ScalaCheckSuite:
   override def scalaCheckTestParameters: Parameters =
     super.scalaCheckTestParameters.withMinSuccessfulTests(1000)
 
-  private def roundTrips[A: Encoder: Decoder](a: A): Boolean =
-    parse(a.asJson.noSpaces).flatMap(_.as[A]) == Right(a)
+  private def roundTrips[A: Encoder: Decoder](a: A)(using CanEqual[A, A]): Boolean =
+    parse(a.asJson.noSpaces).flatMap(_.as[A]).exists(_ == a)
 
   property("every observation round-trips through JSON text"):
     forAll((o: Observation) => roundTrips(o))

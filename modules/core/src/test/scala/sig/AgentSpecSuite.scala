@@ -29,32 +29,35 @@ class AgentSpecSuite extends munit.FunSuite:
 
   test("duplicate tool names are rejected, naming the duplicate"):
     val result = AgentSpec.of(tools = Vector(tool("a"), tool("b"), tool("a")))
-    assertEquals(result.left.toOption, Some("duplicate tool names: a"))
+    assertEquals(
+      result.left.map(_.problems),
+      Left(Vector(SpecProblem.DuplicateToolNames(Vector(ToolName("a")))))
+    )
+    assertEquals(result.left.map(_.getMessage), Left("duplicate tool names: a"))
 
   test("an empty tool name is rejected"):
-    assert(AgentSpec.of(tools = Vector(tool(""))).isLeft)
+    assertEquals(
+      AgentSpec.of(tools = Vector(tool(""))).left.map(_.problems),
+      Left(Vector(SpecProblem.EmptyToolName))
+    )
 
   test("every invalid budget and retry field is reported at once"):
     val bad = Budget(0, -1, 0, Duration.Zero, Some(0), Some(0))
-    val Left(msg) = AgentSpec.of(budget = bad, retry = RetryPolicy(0)): @unchecked
-    List(
-      "maxModelCalls",
-      "maxToolCalls",
-      "maxConcurrentTools",
-      "deadline",
-      "maxTotalTokens",
-      "maxOutputTokensPerCall",
-      "maxAttemptsPerCall"
-    )
-      .foreach(field => assert(msg.contains(field), s"missing $field in: $msg"))
+    val settings = AgentSpec
+      .of(budget = bad, retry = RetryPolicy(0))
+      .left
+      .map(_.problems.collect { case SpecProblem.OutOfRange(setting, _) =>
+        setting
+      })
+    assertEquals(settings.left.map(_.toSet), Left(Setting.values.toSet))
 
   test("a side-effecting tool that does not halt on an unknown outcome is rejected (ADR-0015)"):
     val unsafe = ToolSpec
       .sideEffecting(ToolName("pay"), "d", Json.obj())
       .copy(onUnknown = UnknownOutcomePolicy.ReportToModel)
     assertEquals(
-      AgentSpec.of(tools = Vector(unsafe)).left.toOption,
-      Some("side-effecting tools must halt on an unknown outcome (ADR-0015): pay")
+      AgentSpec.of(tools = Vector(unsafe)).left.map(_.problems),
+      Left(Vector(SpecProblem.UnknownSideEffectNotHalting(Vector(ToolName("pay")))))
     )
 
   test("a read-only tool may be configured to halt on an unknown outcome"):

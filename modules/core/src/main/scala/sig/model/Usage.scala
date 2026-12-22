@@ -20,14 +20,14 @@ import io.circe.derivation.ConfiguredCodec
 import JsonConfig.given
 
 /** Token counts for one model call. */
-final case class Usage(inputTokens: Long, outputTokens: Long) derives ConfiguredCodec:
+final case class Usage(inputTokens: Long, outputTokens: Long) derives ConfiguredCodec, CanEqual:
   def total: Long = inputTokens + outputTokens
 
 /**
  * Where a usage figure came from (ADR-0006). The two are never mixed or silently converted: an estimate stays
  * marked as one even after it is counted against a budget.
  */
-enum UsageReport derives ConfiguredCodec:
+enum UsageReport derives ConfiguredCodec, CanEqual:
   /** Reported by the provider after the call. */
   case Observed(usage: Usage)
 
@@ -44,4 +44,4 @@ enum UsageReport derives ConfiguredCodec:
     case Estimated(u) => u
 
 /** One model call's usage in the run's ledger. */
-final case class LedgerEntry(command: CommandId, report: UsageReport) derives ConfiguredCodec
+final case class LedgerEntry(command: CommandId, report: UsageReport) derives ConfiguredCodec, CanEqual

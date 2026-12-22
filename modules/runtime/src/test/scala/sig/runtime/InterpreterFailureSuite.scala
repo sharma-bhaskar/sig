@@ -56,7 +56,7 @@ class InterpreterFailureSuite extends CatsEffectSuite:
       refund = Tool.sideEffecting[IO, Q, String]("refund", "d", Json.obj())(_ => IO.pure("done"))
       // The approval is given only once the lookup is running, so the failure below happens mid-tool.
       approver = Approver[IO](_ => started.get.as(ApprovalDecision.Approved))
-      agent = Agent.of[IO](model(open), Vector(lookup, refund), Some(approver)).fold(sys.error, identity)
+      agent = Agent.of[IO](model(open), Vector(lookup, refund), Some(approver)).fold(e => throw e, identity)
       // Fail when dispatching the refund's ExecuteTool, while the lookup is still running.
       hooks = Interpreter.Hooks[IO] {
         case Command.ExecuteTool(_, `refundCall`) => Some(IO.raiseError(IllegalStateException("injected")))

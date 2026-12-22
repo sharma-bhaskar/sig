@@ -23,7 +23,7 @@ import sig.model.*
 /**
  * What an approver is asked: the exact call, the command it belongs to, and the tool's static description.
  */
-final case class ApprovalRequest(command: CommandId, call: ToolCall, tool: ToolSpec)
+final case class ApprovalRequest(command: CommandId, call: ToolCall, tool: ToolSpec) derives CanEqual
 
 /**
  * Decides whether an approval-required tool call may run (ADR-0013). The interpreter attaches the requested
@@ -63,6 +63,25 @@ final class Agent[F[_]] private (
     val approver: Approver[F]
 )
 
+/** One reason `Agent.of` refused an agent. */
+enum AgentProblem derives CanEqual:
+  /** The spec built from the tools and settings is invalid. */
+  case InSpec(problem: SpecProblem)
+  case NonPositiveTimeout(tools: Vector[ToolName])
+
+  /** An uninterruptible tool is never cancelled, so a timeout could not be honoured (ADR-0005). */
+  case TimeoutOnUninterruptible(tools: Vector[ToolName])
+
+  def message: String = this match
+    case InSpec(problem) => problem.message
+    case NonPositiveTimeout(tools) => s"tool timeouts must be positive: ${tools.map(_.value).mkString(", ")}"
+    case TimeoutOnUninterruptible(tools) =>
+      s"an uninterruptible tool cannot have a timeout: ${tools.map(_.value).mkString(", ")}"
+
+/** `Agent.of` refused an agent. Never empty. An exception too, so `F.fromEither(Agent.of(...))` works. */
+final case class InvalidAgent(problems: Vector[AgentProblem])
+    extends IllegalArgumentException(problems.map(_.message).mkString("; ")) derives CanEqual
+
 object Agent:
   def of[F[_]: Applicative](
       model: ChatModel[F],
@@ -72,17 +91,21 @@ object Agent:
       budget: Budget = Budget.default,
       retry: RetryPolicy = RetryPolicy.default,
       onDenial: DenialPolicy = DenialPolicy.ReportToModel
-  ): Either[String, Agent[F]] =
-    val badTimeouts = tools.collect { case t if t.timeout.exists(_.length <= 0) => t.name.value }
+  ): Either[InvalidAgent, Agent[F]] =
+    val badTimeouts = tools.collect { case t if t.timeout.exists(_.length <= 0) => t.name }
     val uninterruptibleTimeouts = tools.collect {
-      case t if t.timeout.nonEmpty && t.spec.cancellation == CancellationMode.Uninterruptible => t.name.value
+      case t if t.timeout.nonEmpty && t.spec.cancellation == CancellationMode.Uninterruptible => t.name
     }
-    if badTimeouts.nonEmpty then Left(s"tool timeouts must be positive: ${badTimeouts.mkString(", ")}")
-    else if uninterruptibleTimeouts.nonEmpty then
-      Left(s"an uninterruptible tool cannot have a timeout: ${uninterruptibleTimeouts.mkString(", ")}")
-    else
-      AgentSpec
-        .of(instructions, tools.map(_.spec), budget, retry, onDenial)
-        .map(spec =>
+    val own = Vector(
+      Option.when(badTimeouts.nonEmpty)(AgentProblem.NonPositiveTimeout(badTimeouts)),
+      Option.when(uninterruptibleTimeouts.nonEmpty)(
+        AgentProblem.TimeoutOnUninterruptible(uninterruptibleTimeouts)
+      )
+    ).flatten
+    AgentSpec.of(instructions, tools.map(_.spec), budget, retry, onDenial) match
+      case Right(spec) if own.isEmpty =>
+        Right(
           new Agent(spec, model, tools.map(t => t.name -> t).toMap, approver.getOrElse(Approver.denyAll[F]))
         )
+      case Right(_) => Left(InvalidAgent(own))
+      case Left(invalid) => Left(InvalidAgent(invalid.problems.map(AgentProblem.InSpec(_)) ++ own))

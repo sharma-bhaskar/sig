@@ -45,7 +45,16 @@ final case class RuntimeConfig(
     inputBuffer: Int,
     cancelGrace: FiniteDuration = 5.seconds,
     maxToolBodies: Int = 64
-)
+) derives CanEqual:
+
+  /** This configuration, or every reason it cannot be used. `SigRuntime.resource` raises the latter. */
+  def validated: Either[InvalidRuntimeConfig, RuntimeConfig] =
+    val problems = Vector(
+      Option.when(eventBuffer < 1 || inputBuffer < 1)(RuntimeConfigProblem.BufferBelowOne),
+      Option.when(cancelGrace < Duration.Zero)(RuntimeConfigProblem.NegativeCancelGrace),
+      Option.when(maxToolBodies < 1)(RuntimeConfigProblem.NoToolBodies)
+    ).flatten
+    Either.cond(problems.isEmpty, this, InvalidRuntimeConfig(this, problems))
 
 object RuntimeConfig:
   val default: RuntimeConfig = RuntimeConfig(eventBuffer = 256, inputBuffer = 64)
@@ -128,19 +137,23 @@ final class SigRuntime[F[_]: Async] private (
   /** Tool bodies running now across all runs, abandoned ones included. At most `config.maxToolBodies`. */
   def activeToolBodies: F[Long] = host.bodyPermits.available.map(config.maxToolBodies - _)
 
+/** One reason a `RuntimeConfig` was refused. */
+enum RuntimeConfigProblem derives CanEqual:
+  case BufferBelowOne, NegativeCancelGrace, NoToolBodies
+
+  def message: String = this match
+    case BufferBelowOne => "eventBuffer and inputBuffer must be at least 1"
+    case NegativeCancelGrace => "cancelGrace must not be negative"
+    case NoToolBodies => "maxToolBodies must be at least 1"
+
+/** `SigRuntime.resource` refused its configuration. Never empty. */
+final case class InvalidRuntimeConfig(config: RuntimeConfig, problems: Vector[RuntimeConfigProblem])
+    extends IllegalArgumentException(s"${problems.map(_.message).mkString("; ")}: $config") derives CanEqual
+
 object SigRuntime:
   def resource[F[_]: Async](config: RuntimeConfig = RuntimeConfig.default): Resource[F, SigRuntime[F]] =
-    val problems = Vector(
-      Option.when(config.eventBuffer < 1 || config.inputBuffer < 1)(s"buffers must be at least 1"),
-      Option.when(config.cancelGrace < Duration.Zero)("cancelGrace must not be negative"),
-      Option.when(config.maxToolBodies < 1)("maxToolBodies must be at least 1")
-    ).flatten
     for
-      _ <- Resource.eval(
-        Async[F]
-          .raiseError[Unit](IllegalArgumentException(s"${problems.mkString("; ")}: $config"))
-          .whenA(problems.nonEmpty)
-      )
+      _ <- Resource.eval(Async[F].fromEither(config.validated))
       // Released in reverse: tool bodies first (cancelled, and waited for without a bound), then the keepers
       // (which may record the terminations that caused), then any settlement a keeper did not complete.
       pending <- Resource.make(Ref.of[F, Map[Unique.Token, F[Unit]]](Map.empty))(

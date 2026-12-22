@@ -12,9 +12,23 @@ val Scala3 = "3.3.7"
 ThisBuild / scalaVersion := Scala3
 ThisBuild / crossScalaVersions := Seq(Scala3)
 
+// `==` only between types that declare they may be compared (CanEqual), in main and test code alike.
+ThisBuild / scalacOptions += "-language:strictEquality"
+
 ThisBuild / githubWorkflowJavaVersions := Seq(JavaSpec.temurin("17"))
 // Nothing is published during M0.
 ThisBuild / tlCiReleaseBranches := Seq.empty
+
+// Run the examples in CI too: they are the README's quickstart and must keep working.
+ThisBuild / githubWorkflowBuildPostamble += WorkflowStep.Sbt(
+  List(
+    "examples/run",
+    "examples/runMain sig.examples.PureMachineDemo",
+    "examples/runMain sig.examples.Quickstart"
+  ),
+  name = Some("Run the examples"),
+  cond = Some("matrix.java == 'temurin@17' && matrix.os == 'ubuntu-22.04'")
+)
 
 // The dependency-graph job needs to write a snapshot. Grant that to this job only, rather than making the
 // repository's default workflow token read-write for every job.

@@ -45,11 +45,9 @@ class ToolSuite extends CatsEffectSuite:
   test("Agent.of rejects a tool timeout that is not positive"):
     val model: ChatModel[IO] = _ => fs2.Stream.empty
     val tool = Tool.readOnly[IO, Json, Json]("t", "d", Json.obj())(IO.pure)
-    assert(
-      Agent
-        .of[IO](model, Vector(tool.withTimeout(Duration.Zero)))
-        .left
-        .exists(_.contains("timeouts must be positive"))
+    assertEquals(
+      Agent.of[IO](model, Vector(tool.withTimeout(Duration.Zero))).left.map(_.problems),
+      Left(Vector(AgentProblem.NonPositiveTimeout(Vector(ToolName("t")))))
     )
     assert(Agent.of[IO](model, Vector(tool.withTimeout(1.second))).isRight)
 

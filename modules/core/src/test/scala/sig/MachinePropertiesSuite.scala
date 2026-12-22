@@ -67,7 +67,7 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
         ),
         retry = RetryPolicy(attempts)
       )
-      .fold(sys.error, identity)
+      .fold(e => throw e, identity)
 
   private val genBudgetedRun: Gen[(AgentSpec, Vector[Observation])] =
     genBudgetedSpec.flatMap(s => genRun(60, s).map((s, _)))
@@ -89,7 +89,7 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
         retry = RetryPolicy(2),
         onDenial = onDenial
       )
-      .fold(sys.error, identity)
+      .fold(e => throw e, identity)
 
   private val genPolicyCase: Gen[(AgentSpec, Vector[Observation])] =
     genPolicySpec.flatMap(s => Gen.frequency(4 -> genRun(60, s), 1 -> genNoise).map((s, _)))

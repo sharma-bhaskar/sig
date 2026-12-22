@@ -56,7 +56,7 @@ final case class Reply(
     copy(expectation = Some(description -> check))
 
 object Reply:
-  enum Ending:
+  enum Ending derives CanEqual:
     case Complete(usage: Option[Usage])
     case Fail(error: ModelError)
     case Raise(error: Throwable)

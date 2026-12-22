@@ -29,13 +29,13 @@ class ApprovalSuite extends FunSuite:
   private val guarded = specWith(searchSpec, lookupSpec, guardedRefundSpec)
   private val halting = AgentSpec
     .of(tools = guarded.tools, retry = RetryPolicy(2), onDenial = DenialPolicy.Halt)
-    .fold(sys.error, identity)
+    .fold(e => throw e, identity)
   private def withDenied(onDenial: DenialPolicy) = AgentSpec
     .of(
       tools = Vector(searchSpec, lookupSpec.copy(policy = ToolPolicy.Deny), guardedRefundSpec),
       onDenial = onDenial
     )
-    .fold(sys.error, identity)
+    .fold(e => throw e, identity)
 
   private val refundCall = ToolCall(CallId("r1"), refund, Json.obj("orderId" -> Json.fromString("A-17")))
 
@@ -301,7 +301,7 @@ class ApprovalSuite extends FunSuite:
   test("approval-required calls count towards the batch's tool budget, but only executions use it"):
     val tight = AgentSpec
       .of(tools = guarded.tools, budget = Budget.default.copy(maxToolCalls = 1))
-      .fold(sys.error, identity)
+      .fold(e => throw e, identity)
     val tooMany = Machine.run(tight, ask(call("c1", search), refundCall))
     assertEquals(
       tooMany.state.outcome,

@@ -23,13 +23,13 @@ final case class ModelRequest(
     instructions: Option[String],
     messages: Vector[Message],
     tools: Vector[ToolSpec]
-)
+) derives CanEqual
 
 /**
  * An instruction from the machine to the interpreter. Commands are derived, not journalled: replay checks
  * that the machine issues the same commands again.
  */
-enum Command:
+enum Command derives CanEqual:
   /**
    * Call the model. `attempt` starts at 1 and grows with retries of the same step. `maxOutputTokens` is the
    * output cap the provider must apply: the per-call limit, lowered to what remains of the token budget.

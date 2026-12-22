@@ -49,7 +49,7 @@ final case class Budget(
     deadline: FiniteDuration,
     maxTotalTokens: Option[Long],
     maxOutputTokensPerCall: Option[Int]
-)
+) derives CanEqual
 
 object Budget:
   val default: Budget = Budget(
@@ -65,18 +65,45 @@ object Budget:
  * How often a failed model call is attempted for one step. Each attempt also counts against
  * [[Budget.maxModelCalls]].
  */
-final case class RetryPolicy(maxAttemptsPerCall: Int)
+final case class RetryPolicy(maxAttemptsPerCall: Int) derives CanEqual
 
 object RetryPolicy:
   val default: RetryPolicy = RetryPolicy(maxAttemptsPerCall = 3)
 
 /** What the run does when a tool call is denied, by its policy or by the approver (ADR-0013). */
-enum DenialPolicy derives ConfiguredCodec:
+enum DenialPolicy derives ConfiguredCodec, CanEqual:
   /** Tell the model the call was denied, as a structured result, and continue. */
   case ReportToModel
 
   /** Stop the run with `Stopped(ToolDenied)`. Nothing else from the batch starts. */
   case Halt
+
+/** A configuration setting that `AgentSpec.of` checks. */
+enum Setting derives CanEqual:
+  case MaxModelCalls, MaxToolCalls, MaxConcurrentTools, Deadline, MaxTotalTokens, MaxOutputTokensPerCall,
+    MaxAttemptsPerCall
+
+/** One reason a spec cannot be run correctly. Values, so callers can match on them rather than parse text. */
+enum SpecProblem derives CanEqual:
+  case DuplicateToolNames(names: Vector[ToolName])
+  case EmptyToolName
+
+  /** Side-effecting tools must halt on an unknown outcome (ADR-0015). */
+  case UnknownSideEffectNotHalting(tools: Vector[ToolName])
+
+  /** `setting` is outside its allowed range, described by `requirement`. */
+  case OutOfRange(setting: Setting, requirement: String)
+
+  def message: String = this match
+    case DuplicateToolNames(names) => s"duplicate tool names: ${names.map(_.value).mkString(", ")}"
+    case EmptyToolName => "a tool name is empty"
+    case UnknownSideEffectNotHalting(tools) =>
+      s"side-effecting tools must halt on an unknown outcome (ADR-0015): ${tools.map(_.value).mkString(", ")}"
+    case OutOfRange(setting, requirement) => s"$setting $requirement"
+
+/** `AgentSpec.of` refused a spec. Never empty. An exception too, so it can be raised as it is. */
+final case class InvalidAgentSpec(problems: Vector[SpecProblem])
+    extends IllegalArgumentException(problems.map(_.message).mkString("; ")) derives CanEqual
 
 /**
  * The static configuration of an agent: everything the machine needs besides the observations.
@@ -89,7 +116,7 @@ final case class AgentSpec private (
     budget: Budget,
     retry: RetryPolicy,
     onDenial: DenialPolicy
-):
+) derives CanEqual:
   private val byName: Map[ToolName, ToolSpec] = tools.iterator.map(t => t.name -> t).toMap
 
   def tool(name: ToolName): Option[ToolSpec] = byName.get(name)
@@ -101,35 +128,34 @@ object AgentSpec:
       budget: Budget = Budget.default,
       retry: RetryPolicy = RetryPolicy.default,
       onDenial: DenialPolicy = DenialPolicy.ReportToModel
-  ): Either[String, AgentSpec] =
-    val duplicates = tools.groupBy(_.name).collect { case (n, ts) if ts.size > 1 => n.value }.toVector.sorted
+  ): Either[InvalidAgentSpec, AgentSpec] =
+    import Setting.*
+    val duplicates =
+      tools.groupBy(_.name).collect { case (n, ts) if ts.size > 1 => n }.toVector.sortBy(_.value)
     val unsafeUnknown = tools.collect {
-      case t if t.effect == ToolEffect.SideEffecting && t.onUnknown != UnknownOutcomePolicy.Halt =>
-        t.name.value
+      case t if t.effect == ToolEffect.SideEffecting && t.onUnknown != UnknownOutcomePolicy.Halt => t.name
     }
+    def outOfRange(broken: Boolean, setting: Setting, requirement: String) =
+      Option.when(broken)(SpecProblem.OutOfRange(setting, requirement))
     val problems = Vector(
-      Option.when(duplicates.nonEmpty)(s"duplicate tool names: ${duplicates.mkString(", ")}"),
-      Option.when(tools.exists(_.name.value.isEmpty))("a tool name is empty"),
-      Option.when(unsafeUnknown.nonEmpty)(
-        s"side-effecting tools must halt on an unknown outcome (ADR-0015): ${unsafeUnknown.mkString(", ")}"
+      Option.when(duplicates.nonEmpty)(SpecProblem.DuplicateToolNames(duplicates)),
+      Option.when(tools.exists(_.name.value.isEmpty))(SpecProblem.EmptyToolName),
+      Option.when(unsafeUnknown.nonEmpty)(SpecProblem.UnknownSideEffectNotHalting(unsafeUnknown)),
+      outOfRange(budget.maxModelCalls < 1, MaxModelCalls, "must be at least 1"),
+      outOfRange(budget.maxToolCalls < 0, MaxToolCalls, "must not be negative"),
+      outOfRange(budget.maxConcurrentTools < 1, MaxConcurrentTools, "must be at least 1"),
+      outOfRange(budget.deadline <= Duration.Zero, Deadline, "must be positive"),
+      outOfRange(budget.maxTotalTokens.exists(_ < 1), MaxTotalTokens, "must be at least 1"),
+      outOfRange(budget.maxOutputTokensPerCall.exists(_ < 1), MaxOutputTokensPerCall, "must be at least 1"),
+      outOfRange(
+        budget.maxOutputTokensPerCall.zip(budget.maxTotalTokens).exists((per, total) => per > total),
+        MaxOutputTokensPerCall,
+        "must not exceed MaxTotalTokens"
       ),
-      Option.when(budget.maxModelCalls < 1)("budget.maxModelCalls must be at least 1"),
-      Option.when(budget.maxToolCalls < 0)("budget.maxToolCalls must not be negative"),
-      Option.when(budget.maxConcurrentTools < 1)("budget.maxConcurrentTools must be at least 1"),
-      Option.when(budget.deadline <= Duration.Zero)("budget.deadline must be positive"),
-      Option.when(budget.maxTotalTokens.exists(_ < 1))("budget.maxTotalTokens must be at least 1"),
-      Option.when(budget.maxOutputTokensPerCall.exists(_ < 1))(
-        "budget.maxOutputTokensPerCall must be at least 1"
-      ),
-      Option.when(
-        budget.maxOutputTokensPerCall.zip(budget.maxTotalTokens).exists((per, total) => per > total)
-      )(
-        "budget.maxOutputTokensPerCall must not exceed budget.maxTotalTokens"
-      ),
-      Option.when(retry.maxAttemptsPerCall < 1)("retry.maxAttemptsPerCall must be at least 1")
+      outOfRange(retry.maxAttemptsPerCall < 1, MaxAttemptsPerCall, "must be at least 1")
     ).flatten
     Either.cond(
       problems.isEmpty,
       AgentSpec(instructions, tools, budget, retry, onDenial),
-      problems.mkString("; ")
+      InvalidAgentSpec(problems)
     )

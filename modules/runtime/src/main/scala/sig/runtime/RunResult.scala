@@ -27,7 +27,8 @@ import sig.model.JsonConfig.given
  * reads it.
  */
 final case class JournalEntry(sequence: Long, atEpochMillis: Long, observation: Observation)
-    derives ConfiguredCodec
+    derives ConfiguredCodec,
+      CanEqual
 
 /**
  * The result of a run that the machine finished.
@@ -35,15 +36,18 @@ final case class JournalEntry(sequence: Long, atEpochMillis: Long, observation: 
  * `trace` holds every command and event the machine produced and its final state. Events are always complete
  * here, whatever reached the event stream: delivery is best effort (ADR-0016).
  */
-final case class RunResult(trace: Trace, journal: Vector[JournalEntry]):
+final case class RunResult private (trace: Trace, journal: Vector[JournalEntry], outcome: Outcome)
+    derives CanEqual:
   def state: RunState = trace.state
-
-  /** Always defined: a `RunResult` exists only for a finished run. */
-  def outcome: Outcome = trace.state.outcome.getOrElse(sys.error("RunResult for an unfinished run"))
 
   def events: Vector[RunEvent] = trace.events
   def commands: Vector[Command] = trace.commands
   def observations: Vector[Observation] = journal.map(_.observation)
+
+object RunResult:
+  /** The result of a run, if the machine has finished it: a `RunResult` only ever holds a decided outcome. */
+  def finished(trace: Trace, journal: Vector[JournalEntry]): Option[RunResult] =
+    trace.state.outcome.map(RunResult(trace, journal, _))
 
 /**
  * The interpreter itself failed: an internal error, or the run was cancelled from outside its own control

@@ -50,7 +50,7 @@ object PureMachineDemo:
           .copy(cancellation = CancellationMode.Uninterruptible)
       )
     )
-    .fold(sys.error, identity)
+    .fold(e => throw e, identity)
 
   private val lookupCall = ToolCall(CallId("call_1"), lookup, Json.obj("orderId" -> "A-17".asJson))
   private val refundCall =
