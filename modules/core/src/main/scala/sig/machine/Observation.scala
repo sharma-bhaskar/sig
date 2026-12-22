@@ -67,8 +67,14 @@ enum Observation derives ConfiguredCodec:
   case ToolStarted(command: CommandId)
 
   /**
-   * The tool's outcome. Valid for a started tool, and for one that never started because its arguments failed
-   * validation (then the outcome is `Failed`).
+   * The interpreter could not prepare the call (its arguments failed to decode or validate), so the body was
+   * never started. Valid only for a requested tool that has not started. This is not an execution outcome.
+   */
+  case ToolPreparationFailed(command: CommandId, reason: String)
+
+  /**
+   * The outcome of executing the tool's body. Valid only for a tool whose start the machine accepted
+   * (`ToolStarted`), and afterwards as a late settlement of an unknown outcome.
    */
   case ToolFinished(command: CommandId, outcome: ToolOutcome)
 
@@ -77,6 +83,13 @@ enum Observation derives ConfiguredCodec:
    * arguments); a decision about anything else authorizes nothing.
    */
   case ApprovalDecided(command: CommandId, call: ToolCall, decision: ApprovalDecision)
+
+  /**
+   * No decision could be obtained for a `RequestApproval`: the approval infrastructure failed. Not a denial
+   * by anyone, and recorded as such, but it authorizes nothing: the call does not run. Same matching rules as
+   * `ApprovalDecided`.
+   */
+  case ApprovalUnavailable(command: CommandId, call: ToolCall, reason: String)
 
   /** The run's wall-time budget elapsed. */
   case DeadlineReached

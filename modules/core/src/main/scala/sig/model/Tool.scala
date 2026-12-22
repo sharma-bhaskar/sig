@@ -98,7 +98,10 @@ object ToolSpec:
  * never repeats the call to find out (ADR-0015).
  */
 enum UnknownReason derives ConfiguredCodec:
-  /** The per-tool timeout elapsed. The body may still be running. */
+  /**
+   * The per-tool timeout elapsed and the body was cancelled part-way. Until increment 8 the interpreter waits
+   * for the body to stop before reporting this; from then, a body that does not stop is `Abandoned`.
+   */
   case TimedOut
 
   /** The tool did not stop within the cancellation grace period and was left running. */
@@ -119,8 +122,9 @@ enum ToolOutcome derives ConfiguredCodec:
   case Succeeded(output: Json)
 
   /**
-   * A known failure with no effect applied: the tool declared it failed cleanly, or its arguments failed to
-   * decode so the body never ran. Anything less certain is [[ToolOutcome.Unknown]].
+   * A known failure with no effect applied: the tool declared it failed cleanly. Arguments that fail to
+   * decode are not an execution outcome (the body never ran): that is a `ToolPreparationFailed` observation.
+   * Anything less certain is [[ToolOutcome.Unknown]].
    */
   case Failed(message: String)
 

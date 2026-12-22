@@ -41,9 +41,14 @@ object RuntimeConfig:
 trait RunHandle[F[_]]:
 
   /**
-   * The run's events, in the order the machine produced them, for one consumer. Delivery is best effort: the
-   * stream may stop before `RunFinished` if the consumer falls behind when the run is cancelled or times out.
-   * The complete record is in `result`.
+   * The run's events, in the order the machine produced them.
+   *
+   * Single consumer: the stream may be run once. Running it a second time (also a second `events` call) fails
+   * that second stream with `IllegalStateException`; it never splits or duplicates events between consumers.
+   * To fan out, consume it once and broadcast (for example with `fs2.concurrent.Topic`).
+   *
+   * Delivery is best effort: the stream may stop before `RunFinished` if the consumer falls behind when the
+   * run is cancelled or times out. The complete record is in `result`.
    */
   def events: Stream[F, RunEvent]
 

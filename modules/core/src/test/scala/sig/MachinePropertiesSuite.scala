@@ -21,6 +21,7 @@ import munit.ScalaCheckSuite
 import org.scalacheck.{Gen, Prop}
 import org.scalacheck.Prop.{forAll, propBoolean}
 import org.scalacheck.Test.Parameters
+import org.scalacheck.rng.Seed
 import sig.Fixtures.*
 import sig.Generators.*
 import sig.machine.*
@@ -53,12 +54,14 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
       total <- Gen.option(Gen.choose(1L, 3000L))
       perCall <- Gen.option(Gen.choose(1, 500)).map(_.filter(p => total.forall(p <= _)))
       attempts <- Gen.choose(1, 3)
+      concurrency <- Gen.choose(1, 3)
     yield AgentSpec
       .of(
         tools = spec.tools,
         budget = Budget.default.copy(
           maxModelCalls = models,
           maxToolCalls = tools,
+          maxConcurrentTools = concurrency,
           maxTotalTokens = total,
           maxOutputTokensPerCall = perCall
         ),
@@ -77,10 +80,12 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
         Gen.frequency(2 -> ToolPolicy.Auto, 3 -> ToolPolicy.RequireApproval, 1 -> ToolPolicy.Deny)
       )
       onDenial <- Gen.oneOf(DenialPolicy.values.toSeq)
+      concurrency <- Gen.choose(1, 3)
     yield AgentSpec
       .of(
         tools =
           Vector(searchSpec, lookupSpec, guardedRefundSpec).zip(policies).map((t, p) => t.copy(policy = p)),
+        budget = Budget.default.copy(maxConcurrentTools = concurrency),
         retry = RetryPolicy(2),
         onDenial = onDenial
       )
@@ -103,7 +108,7 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
   /**
    * Observations that might plausibly arrive next, weighted towards valid answers to outstanding commands.
    */
-  private def nextObservation(state: RunState): Gen[Observation] =
+  private def nextObservation(state: RunState, wide: Boolean): Gen[Observation] =
     val signals = Gen.frequency(
       1 -> Gen.const(DeadlineReached),
       1 -> genCancelSource.map(CancelRequested(_))
@@ -121,6 +126,15 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
           1 -> Gen.nonEmptyListOf(genMessage).map(ms => Started(ms.toVector)), // usually invalid input
           1 -> Gen.const(Started(Vector.empty))
         )
+      // Wide: replies with many tool calls, so batches exceed the concurrency limit.
+      case Phase.AwaitingModel(cmd, _, _, partial) if wide =>
+        val fresh = CallId(s"w${cmd.value}-${partial.toolCalls.size}") // unique in the run
+        Gen.frequency(
+          10 -> namePool.map(n =>
+            ModelChunkReceived(cmd, ModelChunk.ToolCallChunk(ToolCall(fresh, n, Json.obj())))
+          ),
+          2 -> Gen.option(genSmallUsage).map(ModelCompleted(cmd, _))
+        )
       case Phase.AwaitingModel(cmd, _, _, _) =>
         Gen.frequency(
           6 -> genReplyChunk.map(ModelChunkReceived(cmd, _)),
@@ -128,13 +142,20 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
           1 -> genModelError.map(ModelFailed(cmd, _))
         )
       case Phase.AwaitingTools(batch) =>
-        val executing = batch.collect { case BatchEntry.Executing(c, _, _) => c }
         val awaiting = batch.collect { case BatchEntry.AwaitingApproval(c, call) => (c, call) }
         val unstarted = batch.collect { case BatchEntry.Executing(c, _, false) => c }
-        val finishes = Option.when(executing.nonEmpty)(
-          8 -> Gen.zip(Gen.oneOf(executing), genToolOutcome).map(ToolFinished(_, _))
+        val running = batch.collect { case BatchEntry.Executing(c, _, true) => c }
+        val finishes = Option.when(running.nonEmpty)(
+          8 -> Gen.zip(Gen.oneOf(running), genToolOutcome).map(ToolFinished(_, _))
         )
-        val starts = Option.when(unstarted.nonEmpty)(8 -> Gen.oneOf(unstarted).map(ToolStarted(_)))
+        // Mostly starts, sometimes preparation failures, rarely an impossible finish of an unstarted tool.
+        val starts = Option.when(unstarted.nonEmpty)(
+          8 -> Gen.frequency(
+            8 -> Gen.oneOf(unstarted).map(ToolStarted(_)),
+            2 -> Gen.zip(Gen.oneOf(unstarted), genText).map(ToolPreparationFailed(_, _)),
+            1 -> Gen.zip(Gen.oneOf(unstarted), genToolOutcome).map(ToolFinished(_, _))
+          )
+        )
         val decisions = Option.when(awaiting.nonEmpty)(8 -> Gen.oneOf(awaiting).flatMap(genDecision))
         Gen.frequency(
           (finishes.toList ++ starts.toList ++ decisions.toList :+ (1 -> genStrayDecision(state)))*
@@ -161,23 +182,30 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
       .suchThat(_ != call)
     Gen
       .frequency(6 -> Gen.const(call), 1 -> tampered)
-      .flatMap(c => genApprovalDecision.map(ApprovalDecided(cmd, c, _)))
+      .flatMap(c => genResolution(cmd, c))
+
+  /** An explicit decision, or (less often) an approval infrastructure failure. */
+  private def genResolution(cmd: CommandId, call: ToolCall): Gen[Observation] =
+    Gen.frequency(
+      5 -> genApprovalDecision.map(ApprovalDecided(cmd, call, _)),
+      1 -> genText.map(ApprovalUnavailable(cmd, call, _))
+    )
 
   /** Duplicate, stale or unexpected decisions: for already decided requests, or for arbitrary command ids. */
   private def genStrayDecision(state: RunState): Gen[Observation] =
     val decided = state.approvals.map(r => (r.command, r.call))
     val stale = Option.when(decided.nonEmpty)(
-      4 -> Gen.oneOf(decided).flatMap((c, call) => genApprovalDecision.map(ApprovalDecided(c, call, _)))
+      4 -> Gen.oneOf(decided).flatMap((c, call) => genResolution(c, call))
     )
     val unexpected =
-      1 -> Gen.zip(genCommandId, genToolCall, genApprovalDecision).map(ApprovalDecided(_, _, _))
+      1 -> Gen.zip(genCommandId, genToolCall).flatMap((c, call) => genResolution(c, call))
     Gen.frequency((stale.toList :+ unexpected)*)
 
-  private def genRun(maxLength: Int, s: AgentSpec = spec): Gen[Vector[Observation]] =
+  private def genRun(maxLength: Int, s: AgentSpec = spec, wide: Boolean = false): Gen[Vector[Observation]] =
     def loop(state: RunState, acc: Vector[Observation], remaining: Int): Gen[Vector[Observation]] =
       if remaining == 0 then Gen.const(acc)
       else
-        nextObservation(state).flatMap { obs =>
+        nextObservation(state, wide).flatMap { obs =>
           loop(Machine.transition(s, state, obs).state, acc :+ obs, remaining - 1)
         }
     Gen.choose(1, maxLength).flatMap(loop(RunState.initial, Vector.empty, _))
@@ -188,6 +216,10 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
   private val genAny: Gen[Vector[Observation]] = Gen.frequency(4 -> genRun(60), 1 -> genNoise)
 
   // ---- helpers ----
+
+  /** A fixed sample for coverage tests: they check the generators, so they must not depend on luck. */
+  private def sampleOf[A](n: Int, gen: Gen[A]): List[A] =
+    Gen.listOfN(n, gen).pureApply(Gen.Parameters.default, Seed(20261222L))
 
   /** Every (state before, observation, transition) triple of a run. */
   private def stepsOf(
@@ -260,7 +292,7 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
         val executingSideEffect = (before.phase, o) match
           case (Phase.AwaitingTools(batch), ToolFinished(cmd, _: ToolOutcome.Unknown)) =>
             batch.exists {
-              case BatchEntry.Executing(`cmd`, call, _) =>
+              case BatchEntry.Executing(`cmd`, call, true) =>
                 spec.tool(call.name).exists(_.onUnknown == UnknownOutcomePolicy.Halt)
               case _ => false
             }
@@ -341,6 +373,95 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
             case _ => true
           }
         case _ => true
+    }
+
+  property("only a started tool can finish: finishing an unstarted tool is a protocol violation"):
+    forAll(genAny) { obs =>
+      stepsOf(obs).forall { case (before, o, t) =>
+        (before.phase, o) match
+          case (Phase.AwaitingTools(batch), ToolFinished(cmd, _)) if batch.exists {
+                case BatchEntry.Executing(`cmd`, _, false) => true
+                case _ => false
+              } =>
+            t.state.outcome.exists {
+              case Outcome.Failed(_: RunError.ProtocolViolation) => true
+              case _ => false
+            }
+          case _ => true
+      }
+    }
+
+  property("a preparation failure is never an execution outcome: no ToolFinished event, nothing unknown"):
+    forAll(genAny) { obs =>
+      stepsOf(obs).forall { case (before, o, t) =>
+        o match
+          case ToolPreparationFailed(cmd, _)
+              if !before.isFinished && t.events.exists(_.isInstanceOf[RunEvent.ToolPreparationFailed]) =>
+            !t.events.exists(_.isInstanceOf[RunEvent.ToolFinished]) &&
+            !t.state.unknownOutcomes.exists(_.command == cmd)
+          case _ => true
+      }
+    }
+
+  // ---- bounded parallel execution (increment 7) ----
+
+  private val genConcurrencyCase: Gen[(AgentSpec, Vector[Observation])] =
+    Gen.frequency(
+      1 -> genBudgetedRun,
+      1 -> genPolicyCase,
+      3 -> Gen.oneOf(genBudgetedSpec, genPolicySpec).flatMap(s => genRun(60, s, wide = true).map((s, _)))
+    )
+
+  property("never more tools are executing than maxConcurrentTools allows"):
+    forAll(genConcurrencyCase) { (s, obs) =>
+      stepsOf(obs, s).forall { case (_, _, t) =>
+        t.state.phase match
+          case Phase.AwaitingTools(batch) =>
+            batch.count(_.isInstanceOf[BatchEntry.Executing]) <= s.budget.maxConcurrentTools
+          case _ => true
+      }
+    }
+
+  property("an execution slot is released only by the outcome of the tool that held it"):
+    forAll(genConcurrencyCase) { (s, obs) =>
+      stepsOf(obs, s).forall { case (before, o, t) =>
+        val issued = t.commands.count(_.isInstanceOf[Command.ExecuteTool])
+        (before.phase, t.state.phase) match
+          case (Phase.AwaitingTools(b0), Phase.AwaitingTools(b1)) if issued > 0 =>
+            val freed = b0.count(_.isInstanceOf[BatchEntry.Executing]) + issued -
+              b1.count(_.isInstanceOf[BatchEntry.Executing])
+            // New executions start only into slots freed by this observation, or already free.
+            o match
+              case _: ToolFinished | _: ToolPreparationFailed => freed <= 1
+              case _ => freed == 0
+          case _ => true
+      }
+    }
+
+  property("tool results reach the transcript in the model's call order, whatever order they finish in"):
+    forAll(genConcurrencyCase) { (s, obs) =>
+      val transcript = Machine.run(s, obs).state.transcript
+      transcript.indices.forall { i =>
+        transcript(i) match
+          case Message.Assistant(_, calls) if calls.nonEmpty =>
+            val results = transcript.drop(i + 1).takeWhile(_.isInstanceOf[Message.ToolResult])
+            results.isEmpty || results.collect { case r: Message.ToolResult => r.callId } == calls.map(_.id)
+          case _ => true
+      }
+    }
+
+  property("a call still queued when the run finishes is never executed"):
+    forAll(genConcurrencyCase) { (s, obs) =>
+      val ts = stepsOf(obs, s)
+      ts.indexWhere(_._3.state.isFinished) match
+        case -1 => true
+        case i =>
+          val queued = ts(i)._1.phase match
+            case Phase.AwaitingTools(batch) => batch.collect { case BatchEntry.Queued(c) => c.id }.toSet
+            case _ => Set.empty
+          val executedAfter =
+            ts.drop(i).flatMap(_._3.commands).collect { case Command.ExecuteTool(_, c) => c.id }
+          executedAfter.forall(id => !queued.contains(id))
     }
 
   property("ToolStarted is accepted at most once per command, and only for a requested, unfinished tool"):
@@ -450,17 +571,37 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
       steps.forall { case (before, o, t) =>
         t.commands.forall {
           case Command.ExecuteTool(_, call) if policyOf(s, call).contains(ToolPolicy.RequireApproval) =>
-            o match
-              case ApprovalDecided(a, decided, ApprovalDecision.Approved) =>
-                // The request was pending before this observation, named exactly this call, and is now recorded.
-                requested.get(a).contains(call) && decided == call &&
-                before.phase.match
+            // Backed by a recorded approval of exactly this call, for a request that named it.
+            val backed = t.state.approvals.exists {
+              case ApprovalRecord(a, `call`, ApprovalResult.Decided(ApprovalDecision.Approved)) =>
+                requested.get(a).contains(call)
+              case _ => false
+            }
+            // And issued either by that approval itself (the request was pending), or from the queue, which
+            // an approval-required call enters only through its approval (checked below).
+            val issuedNow = o match
+              case ApprovalDecided(a, `call`, ApprovalDecision.Approved) =>
+                before.phase match
                   case Phase.AwaitingTools(batch) => batch.contains(BatchEntry.AwaitingApproval(a, call))
                   case _ => false
-                && t.state.approvals.lastOption.contains(ApprovalRecord(a, call, ApprovalDecision.Approved))
               case _ => false
+            val fromQueue = before.phase match
+              case Phase.AwaitingTools(batch) => batch.contains(BatchEntry.Queued(call))
+              case _ => false
+            backed && (issuedNow || fromQueue)
           case _ => true
-        }
+        } && (t.state.phase match
+          // Every queued approval-required call has an applied approval.
+          case Phase.AwaitingTools(batch) =>
+            batch.forall {
+              case BatchEntry.Queued(call) if policyOf(s, call).contains(ToolPolicy.RequireApproval) =>
+                t.state.approvals.exists {
+                  case ApprovalRecord(_, `call`, ApprovalResult.Decided(ApprovalDecision.Approved)) => true
+                  case _ => false
+                }
+              case _ => true
+            }
+          case _ => true)
       }
     }
 
@@ -468,7 +609,8 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
     forAll(genPolicyCase) { (s, obs) =>
       val trace = Machine.run(s, obs)
       val deniedCalls = trace.state.approvals.collect {
-        case ApprovalRecord(_, call, _: ApprovalDecision.Denied) => call.id
+        case ApprovalRecord(_, call, ApprovalResult.Decided(_: ApprovalDecision.Denied)) => call.id
+        case ApprovalRecord(_, call, _: ApprovalResult.Unavailable) => call.id
       }.toSet
       val executed = trace.commands.collect { case Command.ExecuteTool(_, call) => call.id }
       val decided = trace.state.approvals.map(_.command)
@@ -482,9 +624,15 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
         case Command.ExecuteTool(_, call) if policyOf(s, call).contains(ToolPolicy.RequireApproval) => call
       }
       val approved = trace.state.approvals.collect {
-        case ApprovalRecord(_, call, ApprovalDecision.Approved) => call
+        case ApprovalRecord(_, call, ApprovalResult.Decided(ApprovalDecision.Approved)) => call
       }
-      approvedExecutions == approved
+      // An approved call may still be queued for a slot when the run finishes, and then never runs. Every
+      // execution is backed by a distinct approval of that exact call; a run that completes executes them all.
+      val backed =
+        approvedExecutions.distinct == approvedExecutions && approvedExecutions.toSet.subsetOf(approved.toSet)
+      val complete = !trace.state.outcome.exists(_.isInstanceOf[Outcome.Succeeded]) ||
+        approvedExecutions.toSet == approved.toSet
+      backed && complete
     }
 
   property("an ignored approval decision changes nothing and issues nothing"):
@@ -507,10 +655,11 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
     }
 
   test("the policy generator reaches every approval path"):
-    val traces = Gen.listOfN(800, genPolicyCase).sample.get.map((s, obs) => Machine.run(s, obs))
+    val traces = sampleOf(1500, genPolicyCase).map((s, obs) => Machine.run(s, obs))
     val events = traces.flatMap(_.events)
     assert(events.exists(_.isInstanceOf[RunEvent.ApprovalGranted]), "no approval granted")
     assert(events.exists(_.isInstanceOf[RunEvent.ToolDenied]), "no denial")
+    assert(events.exists(_.isInstanceOf[RunEvent.ApprovalUnavailable]), "no unavailable approval")
     assert(
       events.exists {
         case RunEvent.ApprovalIgnored(_, r) => r.contains("different call")
@@ -539,15 +688,32 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
       "no run finished while awaiting approval"
     )
 
+  test("the concurrency generator reaches full slots, queued calls, and runs that finish with calls queued"):
+    val runs = sampleOf(500, genConcurrencyCase)
+    val states = runs.flatMap((s, obs) => stepsOf(obs, s).map(t => (s, t._1)))
+    def queued(st: RunState) = st.phase match
+      case Phase.AwaitingTools(batch) => batch.exists(_.isInstanceOf[BatchEntry.Queued])
+      case _ => false
+    assert(states.exists((_, st) => queued(st)))
+    assert(states.exists { (s, st) =>
+      st.phase match
+        case Phase.AwaitingTools(b) =>
+          b.count(_.isInstanceOf[BatchEntry.Executing]) == s.budget.maxConcurrentTools
+        case _ => false
+    })
+    assert(
+      runs.exists((s, obs) => stepsOf(obs, s).exists((before, _, t) => queued(before) && t.state.isFinished))
+    )
+
   test("the budgeted generator hits every enforceable limit"):
     val outcomes =
-      Gen.listOfN(500, genBudgetedRun).sample.get.flatMap((s, obs) => Machine.run(s, obs).state.outcome)
+      sampleOf(500, genBudgetedRun).flatMap((s, obs) => Machine.run(s, obs).state.outcome)
     BudgetLimit.values.foreach { limit =>
       assert(outcomes.contains(Outcome.Stopped(StopReason.BudgetExhausted(limit))), s"never hit $limit")
     }
 
   test("the run generator reaches the interesting states (guards against a vacuous generator)"):
-    val samples = Gen.listOfN(500, genRun(60)).sample.get.map(obs => Machine.run(spec, obs).state)
+    val samples = sampleOf(500, genRun(60)).map(obs => Machine.run(spec, obs).state)
     val outcomes = samples.flatMap(_.outcome)
     assert(outcomes.exists(_.isInstanceOf[Outcome.Succeeded]), "no success")
     assert(

@@ -50,4 +50,5 @@ object TokenEstimate:
         case ToolResultContent.Output(value) => ofText(value.noSpaces)
         case ToolResultContent.Error(message) => ofText(message)
         case ToolResultContent.Denied(reason) => ofText(reason)
+        case ToolResultContent.ApprovalUnavailable(reason) => ofText(reason)
         case ToolResultContent.OutcomeUnknown(reason) => ofText(reason.toString))

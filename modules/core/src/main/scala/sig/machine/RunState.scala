@@ -33,6 +33,12 @@ enum BatchEntry:
   case AwaitingApproval(command: CommandId, call: ToolCall)
 
   /**
+   * Allowed to run (automatically, or approved) and waiting for a free execution slot (`maxConcurrentTools`).
+   * No command has been issued for it; if the run finishes first, it never runs.
+   */
+  case Queued(call: ToolCall)
+
+  /**
    * Sent for execution with `ExecuteTool(command, call)`. `started` becomes true when the interpreter
    * confirms, with `ToolStarted`, that the body is about to run. Until then nothing has run.
    */
@@ -67,8 +73,16 @@ final case class UnknownOutcome(command: CommandId, call: ToolCall, effect: Tool
  */
 final case class LateSettlement(command: CommandId, call: ToolCall, outcome: ToolOutcome)
 
-/** An approval decision the machine applied, for audit. Ignored decisions are not recorded here. */
-final case class ApprovalRecord(command: CommandId, call: ToolCall, decision: ApprovalDecision)
+/** How an approval request was resolved. */
+enum ApprovalResult:
+  /** An approver decided. */
+  case Decided(decision: ApprovalDecision)
+
+  /** No decision could be obtained (approval infrastructure failure). Authorizes nothing. */
+  case Unavailable(reason: String)
+
+/** An approval resolution the machine applied, for audit. Ignored observations are not recorded here. */
+final case class ApprovalRecord(command: CommandId, call: ToolCall, result: ApprovalResult)
 
 /** Where the run is. */
 enum Phase:

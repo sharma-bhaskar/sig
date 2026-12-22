@@ -75,9 +75,13 @@ class ApprovalSuite extends FunSuite:
       )
     )
     assertEquals(t.state.toolCalls, 1)
-    assertEquals(t.state.approvals, Vector(ApprovalRecord(cmd(2), refundCall, ApprovalDecision.Approved)))
+    assertEquals(
+      t.state.approvals,
+      Vector(ApprovalRecord(cmd(2), refundCall, ApprovalResult.Decided(ApprovalDecision.Approved)))
+    )
 
-    val done = Machine.transition(guarded, t.state, ToolFinished(cmd(3), ToolOutcome.Succeeded(Json.True)))
+    val running = Machine.transition(guarded, t.state, ToolStarted(cmd(3))).state
+    val done = Machine.transition(guarded, running, ToolFinished(cmd(3), ToolOutcome.Succeeded(Json.True)))
     assertEquals(
       done.state.transcript.last,
       Message.ToolResult(CallId("r1"), refund, ToolResultContent.Output(Json.True))
@@ -111,6 +115,39 @@ class ApprovalSuite extends FunSuite:
     assertEquals(trace.commands.last, Command.Abort(Vector(cmd(2), cmd(4))))
     assertEquals(trace.state.unknownOutcomes.map(_.command), Vector(cmd(2)))
     assertEquals(executed(trace), Vector(call("c1", search)))
+
+  test("an unavailable approval refuses the call and is recorded as unavailable, not as a denial"):
+    val trace = Machine.run(
+      guarded,
+      ask(refundCall) :+ ApprovalUnavailable(cmd(2), refundCall, "approval service timed out")
+    )
+    assertEquals(executed(trace), Vector.empty)
+    assert(
+      trace.events.contains(RunEvent.ApprovalUnavailable(cmd(2), refundCall, "approval service timed out"))
+    )
+    assert(!trace.events.exists(_.isInstanceOf[RunEvent.ToolDenied]))
+    assertEquals(
+      trace.state.approvals,
+      Vector(ApprovalRecord(cmd(2), refundCall, ApprovalResult.Unavailable("approval service timed out")))
+    )
+    assertEquals(
+      trace.state.transcript.last,
+      Message.ToolResult(
+        CallId("r1"),
+        refund,
+        ToolResultContent.ApprovalUnavailable("approval service timed out")
+      )
+    )
+    // With the halt policy it stops the run, with its own stop reason.
+    val halted = Machine.run(halting, ask(refundCall) :+ ApprovalUnavailable(cmd(2), refundCall, "down"))
+    assertEquals(
+      halted.state.outcome,
+      Some(Outcome.Stopped(StopReason.ApprovalUnavailable(refundCall, "down")))
+    )
+    // A decision after an unavailable result is ignored: the first resolution is final.
+    val late =
+      Machine.transition(guarded, trace.state, ApprovalDecided(cmd(2), refundCall, ApprovalDecision.Approved))
+    assertEquals((late.state, late.commands), (trace.state, Vector.empty))
 
   test("a call whose policy is Deny is denied without asking anyone, and reported to the model"):
     val trace = Machine.run(withDenied(DenialPolicy.ReportToModel), ask(call("c1", lookup)))
@@ -155,7 +192,9 @@ class ApprovalSuite extends FunSuite:
     )
     val rest = Vector(
       ApprovalDecided(cmd(3), refundCall, ApprovalDecision.Approved),
+      ToolStarted(cmd(4)),
       ToolFinished(cmd(4), ToolOutcome.Succeeded(Json.fromString("refunded"))),
+      ToolStarted(cmd(2)),
       ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.fromString("found")))
     )
     val trace = Machine.run(s, ask(calls*) ++ rest)
@@ -170,7 +209,10 @@ class ApprovalSuite extends FunSuite:
   test("the batch waits for every approval, even after all auto tools have finished"):
     val trace = Machine.run(
       guarded,
-      ask(call("c1", search), refundCall) :+ ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True))
+      ask(call("c1", search), refundCall) ++ Vector(
+        ToolStarted(cmd(2)),
+        ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True))
+      )
     )
     assert(trace.state.phase.isInstanceOf[Phase.AwaitingTools])
     assertEquals(trace.commands.count(_.isInstanceOf[Command.CallModel]), 1)

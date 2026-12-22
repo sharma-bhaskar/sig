@@ -57,6 +57,9 @@ enum RunEvent derives ConfiguredCodec:
   /** The call was denied, by its policy or by the approver, and will never run. */
   case ToolDenied(call: ToolCall, reason: String)
 
+  /** No approval decision could be obtained for the call; it will never run. Not a denial. */
+  case ApprovalUnavailable(command: CommandId, call: ToolCall, reason: String)
+
   /**
    * An approval decision was not applied: it named no pending request, a request already decided, or a call
    * other than the one requested. It authorizes nothing and changes nothing.
@@ -65,6 +68,9 @@ enum RunEvent derives ConfiguredCodec:
 
   /** The machine issued `ExecuteTool`. The tool has been requested, not necessarily started. */
   case ToolExecutionRequested(command: CommandId, call: ToolCall)
+
+  /** The tool's arguments failed to decode or validate; its body never ran. */
+  case ToolPreparationFailed(command: CommandId, call: ToolCall, reason: String)
 
   /** The interpreter confirmed that the tool's body is starting: from here, its effect may happen. */
   case ToolExecutionStarted(command: CommandId, call: ToolCall)

@@ -37,6 +37,9 @@ enum StopReason derives ConfiguredCodec:
   /** A tool call was denied and the spec's denial policy is to halt. */
   case ToolDenied(call: ToolCall, reason: String)
 
+  /** No approval decision could be obtained for a call and the spec's denial policy is to halt. */
+  case ApprovalUnavailable(call: ToolCall, reason: String)
+
 /** A failure of the run itself. */
 enum RunError derives ConfiguredCodec:
   /** The model failed and no attempts remain, or the failure was not retryable. */

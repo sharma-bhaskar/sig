@@ -42,6 +42,17 @@ class ToolSuite extends CatsEffectSuite:
 
   private val good = Json.obj("orderId" -> "A-17".asJson, "cents" -> 1999.asJson)
 
+  test("Agent.of rejects a tool timeout that is not positive"):
+    val model: ChatModel[IO] = _ => fs2.Stream.empty
+    val tool = Tool.readOnly[IO, Json, Json]("t", "d", Json.obj())(IO.pure)
+    assert(
+      Agent
+        .of[IO](model, Vector(tool.withTimeout(Duration.Zero)))
+        .left
+        .exists(_.contains("timeouts must be positive"))
+    )
+    assert(Agent.of[IO](model, Vector(tool.withTimeout(1.second))).isRight)
+
   test("valid arguments are decoded, the body runs once, and the result is encoded"):
     for
       runs <- Ref[IO].of(0)

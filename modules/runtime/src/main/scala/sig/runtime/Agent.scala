@@ -29,8 +29,8 @@ final case class ApprovalRequest(command: CommandId, call: ToolCall, tool: ToolS
  * Decides whether an approval-required tool call may run (ADR-0013). The interpreter attaches the requested
  * call to the decision itself, so an approver cannot approve different arguments than it was asked about.
  *
- * An approver that fails (raises an error) is treated as a denial: no tool runs on an approval that was not
- * given.
+ * An approver that fails (raises an error) gave no decision. The run records `ApprovalUnavailable`, which is
+ * kept distinct from a denial in the record but, like a denial, authorizes nothing: the call does not run.
  */
 trait Approver[F[_]]:
   def decide(request: ApprovalRequest): F[ApprovalDecision]
@@ -73,8 +73,11 @@ object Agent:
       retry: RetryPolicy = RetryPolicy.default,
       onDenial: DenialPolicy = DenialPolicy.ReportToModel
   ): Either[String, Agent[F]] =
-    AgentSpec
-      .of(instructions, tools.map(_.spec), budget, retry, onDenial)
-      .map(spec =>
-        new Agent(spec, model, tools.map(t => t.name -> t).toMap, approver.getOrElse(Approver.denyAll[F]))
-      )
+    val badTimeouts = tools.collect { case t if t.timeout.exists(_.length <= 0) => t.name.value }
+    if badTimeouts.nonEmpty then Left(s"tool timeouts must be positive: ${badTimeouts.mkString(", ")}")
+    else
+      AgentSpec
+        .of(instructions, tools.map(_.spec), budget, retry, onDenial)
+        .map(spec =>
+          new Agent(spec, model, tools.map(t => t.name -> t).toMap, approver.getOrElse(Approver.denyAll[F]))
+        )

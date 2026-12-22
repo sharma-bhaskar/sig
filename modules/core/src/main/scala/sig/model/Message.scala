@@ -34,6 +34,9 @@ enum ToolResultContent derives ConfiguredCodec:
   /** The call was not executed because it was denied, by the tool's policy or by the approver. */
   case Denied(reason: String)
 
+  /** The call was not executed because no approval decision could be obtained. */
+  case ApprovalUnavailable(reason: String)
+
   /** Sig stopped waiting before the tool returned; whether its effect happened is unknown. */
   case OutcomeUnknown(reason: UnknownReason)
 

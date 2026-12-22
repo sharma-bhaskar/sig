@@ -18,6 +18,7 @@ package sig.runtime
 
 import io.circe.derivation.ConfiguredCodec
 import sig.machine.*
+import sig.model.{AgentSpec, ToolEffect, UnknownReason}
 import sig.model.JsonConfig.given
 
 /**
@@ -47,8 +48,35 @@ final case class RunResult(trace: Trace, journal: Vector[JournalEntry]):
 /**
  * The interpreter itself failed: an internal error, or the run was cancelled from outside its own control
  * path. The machine did not decide an outcome, so none is invented. `partial` and `journal` are the state
- * reached so far; `partial.state` shows the work that was in flight, including side effects whose outcome is
- * unknown.
+ * reached so far.
+ *
+ * `unresolved` preserves the uncertainty: every tool whose effect may have happened and whose outcome Sig
+ * does not know. That is each tool the machine had accepted as started and that had not finished when the
+ * interpreter failed (the teardown aborted it, so it is reported as `AbortedInFlight`), plus any unknown
+ * outcome already recorded and not settled since. It may over-approximate (a tool accepted as started whose
+ * body never got to run) but never omits a tool that ran. Do not repeat these calls without reconciling them
+ * (ADR-0015, ADR-0017).
  */
-final class InterpreterFailure(val partial: Trace, val journal: Vector[JournalEntry], cause: Throwable)
-    extends RuntimeException(s"the Sig interpreter failed: ${cause.getMessage}", cause)
+final class InterpreterFailure(
+    val partial: Trace,
+    val journal: Vector[JournalEntry],
+    val unresolved: Vector[UnknownOutcome],
+    cause: Throwable
+) extends RuntimeException(s"the Sig interpreter failed: ${cause.getMessage}", cause):
+
+  /** The unresolved tools that may have changed something outside the run. */
+  def unresolvedSideEffects: Vector[UnknownOutcome] = unresolved.filter(_.effect == ToolEffect.SideEffecting)
+
+object InterpreterFailure:
+  /** The unresolved tools of a run stopped in `state` by an interpreter failure. */
+  private[runtime] def unresolvedIn(spec: AgentSpec, state: RunState): Vector[UnknownOutcome] =
+    val settled = state.lateSettlements.map(_.command).toSet
+    val recorded = state.unknownOutcomes.filterNot(u => settled.contains(u.command))
+    val inFlight = state.phase match
+      case Phase.AwaitingTools(batch) =>
+        batch.collect { case BatchEntry.Executing(cmd, call, true) =>
+          val effect = spec.tool(call.name).fold(ToolEffect.SideEffecting)(_.effect)
+          UnknownOutcome(cmd, call, effect, UnknownReason.AbortedInFlight)
+        }
+      case _ => Vector.empty
+    recorded ++ inFlight

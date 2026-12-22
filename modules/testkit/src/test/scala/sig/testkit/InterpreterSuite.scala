@@ -179,7 +179,7 @@ class InterpreterSuite extends CatsEffectSuite:
         case _ => false
       })
 
-  runtime.test("an approver that fails is a denial; nothing runs"): rt =>
+  runtime.test("an approver that fails is recorded as unavailable, not as a denial; nothing runs"): rt =>
     for
       s <- shop
       model <- ScriptedModel[IO](Reply.toolCalls("", refundA17), Reply.text("Sorry."))
@@ -189,8 +189,12 @@ class InterpreterSuite extends CatsEffectSuite:
     yield
       assertEquals(refunds, Vector.empty)
       assert(
-        result.events.contains(RunEvent.ToolDenied(refundA17, "the approver failed: approval service down"))
+        result.events.contains(
+          RunEvent.ApprovalUnavailable(CommandId(2), refundA17, "the approver failed: approval service down")
+        )
       )
+      assert(!result.events.exists(_.isInstanceOf[RunEvent.ToolDenied]))
+      assert(!result.commands.exists(_.isInstanceOf[Command.ExecuteTool]))
 
   runtime.test("malformed arguments never reach the tool body and are never started"): rt =>
     for
@@ -231,35 +235,37 @@ class InterpreterSuite extends CatsEffectSuite:
 
   // ---- cancellation ----
 
-  runtime.test("cancellation before an approved operation starts: the refund never runs and is not unknown"):
-    rt =>
-      for
-        s <- shop
-        lookupStarted <- Deferred[IO, Unit]
-        slowLookup = Tool.readOnly[IO, OrderId, Order]("lookup_order", "d", schema)(_ =>
-          lookupStarted.complete(()) *> IO.never
-        )
-        model <- ScriptedModel[IO](Reply.toolCalls("", lookupA17, refundA17))
-        a = agent(model, Vector(slowLookup, s.refund), Some(Approver.allowAll[IO]))
-        result <- rt.start(a, hello).use { h =>
-          // The refund is approved and its ExecuteTool issued, but it waits behind the lookup (tools run in order).
-          awaitEvent(h)(_.isInstanceOf[RunEvent.ApprovalGranted]) *> lookupStarted.get *> h.cancel *>
-            h.events.compile.drain *> h.result
-        }
-        refunds <- s.refunds.get
-      yield
-        assertEquals(result.outcome, Outcome.Cancelled(CancelSource.Caller))
-        assertEquals(refunds, Vector.empty)
-        val refundCommand = result.commands.collectFirst {
-          case Command.ExecuteTool(id, c) if c == refundA17 => id
-        }.get
-        assert(!result.observations.contains(Observation.ToolStarted(refundCommand)))
-        assertEquals(
-          result.state.unknownOutcomes.map(_.call),
-          Vector(lookupA17),
-          "only the lookup, which had started, is unknown"
-        )
-        assertEquals(result.state.unresolvedSideEffects, Vector.empty)
+  runtime.test(
+    "an approved refund queued behind a running tool never runs after a cancel, and is not unknown"
+  ): rt =>
+    for
+      s <- shop
+      lookupStarted <- Deferred[IO, Unit]
+      slowLookup = Tool.readOnly[IO, OrderId, Order]("lookup_order", "d", schema)(_ =>
+        lookupStarted.complete(()) *> IO.never
+      )
+      model <- ScriptedModel[IO](Reply.toolCalls("", lookupA17, refundA17))
+      oneSlot = Budget.default.copy(maxConcurrentTools = 1)
+      a = agent(model, Vector(slowLookup, s.refund), Some(Approver.allowAll[IO]), oneSlot)
+      result <- rt.start(a, hello).use { h =>
+        // The refund is approved, but the only execution slot is held by the lookup, so it stays queued.
+        awaitEvent(h)(_.isInstanceOf[RunEvent.ApprovalGranted]) *> lookupStarted.get *> h.cancel *> h.result
+      }
+      refunds <- s.refunds.get
+    yield
+      assertEquals(result.outcome, Outcome.Cancelled(CancelSource.Caller))
+      assertEquals(refunds, Vector.empty)
+      assert(!result.commands.exists {
+        case Command.ExecuteTool(_, c) => c == refundA17
+        case _ => false
+      })
+      // (The case of an issued but not yet started tool is in sig.runtime.StartBoundarySuite.)
+      assertEquals(
+        result.state.unknownOutcomes.map(_.call),
+        Vector(lookupA17),
+        "only the lookup, which had started, is unknown"
+      )
+      assertEquals(result.state.unresolvedSideEffects, Vector.empty)
 
   runtime.test("cancelling while awaiting approval aborts the request; nothing runs"): rt =>
     for
@@ -379,7 +385,7 @@ class InterpreterSuite extends CatsEffectSuite:
 
   // ---- ordering and ownership ----
 
-  runtime.test("tools in a batch run one at a time, in command order"): rt =>
+  runtime.test("with one slot, tools in a batch run one at a time, in the model's order"): rt =>
     for
       active <- Ref[IO].of(0)
       maxActive <- Ref[IO].of(0)
@@ -392,7 +398,10 @@ class InterpreterSuite extends CatsEffectSuite:
       )
       calls = (1 to 4).map(i => call(s"c$i", "lookup_order", "orderId" -> s"O-$i".asJson))
       model <- ScriptedModel[IO](Reply.toolCalls("", calls*), Reply.text("ok"))
-      result <- rt.runToEnd(agent(model, Vector(tracked)), hello)
+      result <- rt.runToEnd(
+        agent(model, Vector(tracked), budget = Budget.default.copy(maxConcurrentTools = 1)),
+        hello
+      )
       peak <- maxActive.get
       seen <- order.get
     yield
@@ -401,6 +410,18 @@ class InterpreterSuite extends CatsEffectSuite:
       val started = result.events.collect { case RunEvent.ToolExecutionStarted(id, _) => id }
       val requested = result.commands.collect { case Command.ExecuteTool(id, _) => id }
       assertEquals(started, requested)
+
+  runtime.test("the event stream has a single consumer: a second subscription fails, the first is intact"):
+    rt =>
+      for
+        model <- ScriptedModel[IO](Reply.text("Hello there."))
+        both <- rt.start(agent(model, Vector.empty), hello).use { h =>
+          (h.events.compile.toVector, h.events.compile.toVector.attempt).tupled
+        }
+      yield
+        val (first, second) = both
+        assertEquals(first.last, RunEvent.RunFinished(Outcome.Succeeded("Hello there.")))
+        assert(second.left.exists(_.isInstanceOf[IllegalStateException]))
 
   runtime.test("the runtime rejects buffers smaller than one"): _ =>
     SigRuntime.resource[IO](RuntimeConfig(0, 1)).use_.attempt.map(r => assert(r.isLeft))

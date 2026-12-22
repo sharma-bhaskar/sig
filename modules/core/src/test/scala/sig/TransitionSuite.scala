@@ -152,7 +152,9 @@ class TransitionSuite extends munit.FunSuite:
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c2", lookup))),
       ModelCompleted(cmd(1), None),
+      ToolStarted(cmd(3)),
       ToolFinished(cmd(3), ToolOutcome.Succeeded(Json.fromString("second"))),
+      ToolStarted(cmd(2)),
       ToolFinished(cmd(2), ToolOutcome.Failed("timeout talking to search"))
     )
     val results = state.transcript.collect { case r: Message.ToolResult => r }
@@ -231,6 +233,7 @@ class TransitionSuite extends munit.FunSuite:
       Started(hello),
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
       ModelCompleted(cmd(1), None),
+      ToolStarted(cmd(2)),
       ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True)),
       ModelChunkReceived(cmd(3), ModelChunk.ToolCallChunk(call("c1", refund))),
       ModelCompleted(cmd(3), None)
@@ -299,6 +302,7 @@ class TransitionSuite extends munit.FunSuite:
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c2", refund))),
       ModelCompleted(cmd(1), None),
+      ToolStarted(cmd(2)),
       ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True)),
       ToolStarted(cmd(3)),
       DeadlineReached
@@ -400,6 +404,7 @@ class TransitionSuite extends munit.FunSuite:
         Started(hello),
         ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
         ModelCompleted(cmd(1), None),
+        ToolStarted(cmd(2)),
         ToolFinished(cmd(2), ToolOutcome.Unknown(UnknownReason.Abandoned))
       )
     )
@@ -417,6 +422,7 @@ class TransitionSuite extends munit.FunSuite:
       Started(hello),
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", refund))),
       ModelCompleted(cmd(1), None),
+      ToolStarted(cmd(2)),
       ToolFinished(cmd(2), ToolOutcome.Unknown(UnknownReason.TimedOut))
     )
     val finished = Machine.run(spec, obs).state
@@ -432,6 +438,7 @@ class TransitionSuite extends munit.FunSuite:
       Started(hello),
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", refund))),
       ModelCompleted(cmd(1), None),
+      ToolStarted(cmd(2)),
       ToolFinished(cmd(2), ToolOutcome.Unknown(UnknownReason.TimedOut)),
       ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.fromString("refunded"))),
       ToolFinished(cmd(2), ToolOutcome.Failed("duplicate report"))
@@ -440,13 +447,60 @@ class TransitionSuite extends munit.FunSuite:
       state.lateSettlements,
       Vector(LateSettlement(cmd(2), call("c1", refund), ToolOutcome.Succeeded(Json.fromString("refunded"))))
     )
-    assert(ts.drop(4).forall(t => t.commands.isEmpty && t.events.isEmpty))
+    assert(ts.drop(5).forall(t => t.commands.isEmpty && t.events.isEmpty))
+
+  test("a preparation failure answers the call with an error; it is not an execution outcome"):
+    val (state, ts) = steps(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", refund))),
+      ModelCompleted(cmd(1), None),
+      ToolPreparationFailed(cmd(2), "invalid arguments for tool 'refund': cents must be positive")
+    )
+    assertEquals(
+      ts.last.events.head,
+      RunEvent.ToolPreparationFailed(
+        cmd(2),
+        call("c1", refund),
+        "invalid arguments for tool 'refund': cents must be positive"
+      )
+    )
+    assert(!ts.last.events.exists(_.isInstanceOf[RunEvent.ToolFinished]))
+    assertEquals(state.unknownOutcomes, Vector.empty)
+    assert(
+      state.transcript.contains(
+        Message.ToolResult(
+          CallId("c1"),
+          refund,
+          ToolResultContent.Error("invalid arguments for tool 'refund': cents must be positive")
+        )
+      )
+    )
+
+  test("impossible execution transitions are protocol violations"):
+    def outcomeAfter(obs: Observation*) = steps(
+      (Vector(
+        Started(hello),
+        ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", refund))),
+        ModelCompleted(cmd(1), None)
+      ) ++ obs)*
+    )._1.outcome
+    def isViolation(o: Option[Outcome]) = o.exists {
+      case Outcome.Failed(_: RunError.ProtocolViolation) => true
+      case _ => false
+    }
+    // Finishing a tool that never started.
+    assert(isViolation(outcomeAfter(ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True)))))
+    // Preparation failing after the body started.
+    assert(isViolation(outcomeAfter(ToolStarted(cmd(2)), ToolPreparationFailed(cmd(2), "late"))))
+    // Starting a tool whose preparation already failed.
+    assert(isViolation(outcomeAfter(ToolPreparationFailed(cmd(2), "bad"), ToolStarted(cmd(2)))))
 
   test("an unknown outcome of a read-only tool is reported to the model, and a later settlement is an event"):
     val (state, ts) = steps(
       Started(hello),
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
       ModelCompleted(cmd(1), None),
+      ToolStarted(cmd(2)),
       ToolFinished(cmd(2), ToolOutcome.Unknown(UnknownReason.Abandoned)),
       ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True))
     )
@@ -481,6 +535,7 @@ class TransitionSuite extends munit.FunSuite:
       Started(hello),
       ModelChunkReceived(cmd(1), ModelChunk.Text("x")),
       ModelCompleted(cmd(1), None),
+      ToolStarted(cmd(9)),
       ToolFinished(cmd(9), ToolOutcome.Succeeded(Json.True)),
       DeadlineReached,
       CancelRequested(CancelSource.Caller)

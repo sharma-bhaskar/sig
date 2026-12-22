@@ -2,9 +2,9 @@
 
 A Typelevel-native runtime for executing LLM agents: inspectable, bounded, cancellable and replayable.
 
-Pre-release, not yet published. Implemented so far (M0 increments 0–6): the pure execution state machine, the
-provider and tool SPI, a scripted model for offline tests, and a sequential Cats Effect interpreter. Real
-providers, parallel tools and replay are in progress. Read in this order:
+Pre-release, not yet published. Implemented so far (M0 increments 0–7): the pure execution state machine, the
+provider and tool SPI, a scripted model for offline tests, and a Cats Effect interpreter with bounded parallel
+tools and per-tool timeouts. Cancellation grace periods, replay and real providers are in progress. Read in this order:
 
 1. [ARCHITECTURE.md](ARCHITECTURE.md): the execution model and its guarantees
 2. [docs/adr/](docs/adr/README.md): architecture decision records

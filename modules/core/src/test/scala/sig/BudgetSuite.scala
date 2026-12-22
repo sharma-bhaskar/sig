@@ -77,6 +77,7 @@ class BudgetSuite extends FunSuite:
         Started(hello),
         toolChunk(1, "c1", search),
         ModelCompleted(cmd(1), None),
+        ToolStarted(cmd(2)),
         ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True))
       )
     )
@@ -137,7 +138,9 @@ class BudgetSuite extends FunSuite:
         toolChunk(1, "c1", search),
         toolChunk(1, "c2", lookup),
         ModelCompleted(cmd(1), None),
+        ToolStarted(cmd(2)),
         ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True)),
+        ToolStarted(cmd(3)),
         ToolFinished(cmd(3), ToolOutcome.Succeeded(Json.True)),
         toolChunk(4, "c3", search),
         toolChunk(4, "c4", refund),
@@ -190,7 +193,8 @@ class BudgetSuite extends FunSuite:
     assertEquals(trace.state.tokensCounted, input + 100)
     // The batch runs: tools spend no tokens. The next model call is what the budget refuses.
     assertEquals(trace.commands.collect { case Command.ExecuteTool(_, c) => c.id.value }, Vector("c1"))
-    val after = Machine.transition(s, trace.state, ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True)))
+    val running = Machine.transition(s, trace.state, ToolStarted(cmd(2))).state
+    val after = Machine.transition(s, running, ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True)))
     assertEquals(after.state.outcome, stoppedBy(BudgetLimit.TotalTokens))
     assert(!after.commands.exists(_.isInstanceOf[Command.CallModel]))
 

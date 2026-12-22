@@ -26,8 +26,9 @@ Refinements from the review:
 | 3. Budgets | Done | Increment 3: execution budgets in the machine |
 | 4. Policies and approval | Done | Increment 4: tool policies and approval in the machine |
 | 5. Typed tools and scripted provider | Done | Increment 5: provider SPI, typed tools and the scripted model |
-| 6. Sequential interpreter | Done, awaiting review | Increment 6: sequential Cats Effect interpreter |
-| 7–10 | Not started | |
+| 6. Sequential interpreter | Done, reviewed | Increment 6: sequential Cats Effect interpreter |
+| Refinements, and 7. Parallel tools and timeouts | Done, awaiting review | Increment 7: bounded parallel tools and per-tool timeouts |
+| 8–10 | Not started | |
 
 Deviations so far, each reflected in ARCHITECTURE.md:
 
@@ -50,6 +51,16 @@ Deviations so far, each reflected in ARCHITECTURE.md:
 - Increment 5: a separate `sig-runtime` module holds the SPI and the interpreter, so `sig-core` stays free of
   Cats Effect; `sig-testkit` is created now and also holds the runtime's end-to-end tests. `Tool.prepare` splits
   validation from execution. Unexpected exceptions from side-effecting tools are `Unknown(FailedDuringExecution)`.
+- Increment 7: the concurrency bound is enforced by the machine (`Queued` batch entries), not with
+  `parTraverseN` in the interpreter, so it is replayable and property-tested. A per-tool timeout cancels the
+  body and waits for it to stop, holding the slot (the review asked that capacity never be released while the
+  operation is active); an uncancelable body therefore reports its real outcome when it finishes instead of
+  "keeps running and settles later". That case needs abandonment and moves to increment 8. The timeout is
+  `Tool.withTimeout`, runtime configuration, not part of `ToolSpec`.
+- Review refinements before increment 7: `ToolPreparationFailed` (separate from execution outcomes) and
+  impossible execution transitions rejected by the machine; `ApprovalUnavailable` distinct from a denial;
+  enforced single-consumer events; `InterpreterFailure.unresolved`; the start boundary defined and tested;
+  journal memory documented.
 - Increment 6: a `ToolStarted` observation and start handshake distinguish requested from started tools; a
   requested tool aborted before it started is not an unknown outcome. `ModelCallStarted` was renamed
   `ModelCallRequested`. `Abort` is carried out by the run's teardown rather than per command, because it is only

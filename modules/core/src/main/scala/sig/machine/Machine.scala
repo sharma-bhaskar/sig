@@ -86,11 +86,27 @@ object Machine:
           Vector(RunEvent.ToolExecutionStarted(cmd, call))
         )
 
-      case (p: Phase.AwaitingTools, Observation.ToolFinished(cmd, outcome)) if executing(p, cmd).isDefined =>
-        toolFinished(spec, state, p, cmd, executing(p, cmd).get, outcome)
+      case (p: Phase.AwaitingTools, Observation.ToolPreparationFailed(cmd, reason))
+          if notYetStarted(p, cmd).isDefined =>
+        val call = notYetStarted(p, cmd).get
+        val batch = p.batch.map {
+          case BatchEntry.Executing(`cmd`, c, false) =>
+            BatchEntry.Answered(c, ToolResultContent.Error(reason))
+          case e => e
+        }
+        val failed = RunEvent.ToolPreparationFailed(cmd, call, reason)
+        prependEvent(failed, settleBatch(spec, state.copy(phase = Phase.AwaitingTools(batch)), batch))
+
+      // Only a started tool can finish: anything else is an impossible execution transition.
+      case (p: Phase.AwaitingTools, Observation.ToolFinished(cmd, outcome))
+          if startedTool(p, cmd).isDefined =>
+        toolFinished(spec, state, p, cmd, startedTool(p, cmd).get, outcome)
 
       case (phase, Observation.ApprovalDecided(cmd, call, decision)) =>
-        approvalDecided(spec, state, phase, cmd, call, decision)
+        approvalResolved(spec, state, phase, cmd, call, ApprovalResult.Decided(decision))
+
+      case (phase, Observation.ApprovalUnavailable(cmd, call, reason)) =>
+        approvalResolved(spec, state, phase, cmd, call, ApprovalResult.Unavailable(reason))
 
       case (phase, obs) =>
         val detail = s"${name(obs)} is not valid while ${name(phase)}"
@@ -304,30 +320,36 @@ object Machine:
               cmds :+ Command.RequestApproval(id, call),
               evs :+ RunEvent.ApprovalRequested(id, call)
             )
-          case Some(ToolPolicy.Auto) =>
+          // Issued now, in call order, while a slot is free; otherwise queued for the next free slot.
+          case Some(ToolPolicy.Auto)
+              if batch.count(_.isInstanceOf[BatchEntry.Executing]) < spec.budget.maxConcurrentTools =>
             (
               s.copy(nextCommandId = s.nextCommandId + 1, toolCalls = s.toolCalls + 1),
               batch :+ BatchEntry.Executing(id, call, started = false),
               cmds :+ Command.ExecuteTool(id, call),
               evs :+ RunEvent.ToolExecutionRequested(id, call)
             )
+          case Some(ToolPolicy.Auto) =>
+            (s, batch :+ BatchEntry.Queued(call), cmds, evs)
     }
-    if commands.isEmpty then appendEvents(events, completeBatch(spec, next, batch))
-    else Transition(next.copy(phase = Phase.AwaitingTools(batch)), commands, events)
+    val settled = settleBatch(spec, next.copy(phase = Phase.AwaitingTools(batch)), batch)
+    settled.copy(commands = commands ++ settled.commands, events = events ++ settled.events)
 
   /**
-   * Applies an approver's decision, if it answers a pending `RequestApproval` with the exact call it named.
-   * Anything else is ignored with an `ApprovalIgnored` event and authorizes nothing: a decision for an
-   * unknown command, for a request already decided (duplicate or conflicting), or for a different call. The
-   * first applied decision for a request is final.
+   * Applies an approval resolution (a decision, or the infrastructure's failure to produce one) if it answers
+   * a pending `RequestApproval` with the exact call it named. Anything else is ignored with an
+   * `ApprovalIgnored` event and authorizes nothing: an unknown command, a request already resolved (duplicate
+   * or conflicting), or a different call. The first applied resolution for a request is final. Only
+   * `Decided(Approved)` lets the call run; a denial and an unavailable approval are both refusals, recorded
+   * differently.
    */
-  private def approvalDecided(
+  private def approvalResolved(
       spec: AgentSpec,
       state: RunState,
       phase: Phase,
       cmd: CommandId,
       call: ToolCall,
-      decision: ApprovalDecision
+      result: ApprovalResult
   ): Transition =
     val pending = phase match
       case p: Phase.AwaitingTools =>
@@ -335,41 +357,41 @@ object Machine:
       case _ => None
     pending match
       case Some((p, requested)) if requested == call =>
-        val recorded = state.copy(approvals = state.approvals :+ ApprovalRecord(cmd, call, decision))
-        decision match
-          case ApprovalDecision.Approved =>
-            val id = CommandId(recorded.nextCommandId)
+        val recorded = state.copy(approvals = state.approvals :+ ApprovalRecord(cmd, call, result))
+        result match
+          case ApprovalResult.Decided(ApprovalDecision.Approved) =>
             val batch = p.batch.map {
-              case BatchEntry.AwaitingApproval(`cmd`, c) => BatchEntry.Executing(id, c, started = false)
+              case BatchEntry.AwaitingApproval(`cmd`, c) => BatchEntry.Queued(c)
               case e => e
             }
-            Transition(
-              recorded.copy(
-                phase = Phase.AwaitingTools(batch),
-                nextCommandId = recorded.nextCommandId + 1,
-                toolCalls = recorded.toolCalls + 1
-              ),
-              Vector(Command.ExecuteTool(id, call)),
-              Vector(RunEvent.ApprovalGranted(cmd, call), RunEvent.ToolExecutionRequested(id, call))
+            prependEvent(
+              RunEvent.ApprovalGranted(cmd, call),
+              settleBatch(spec, recorded.copy(phase = Phase.AwaitingTools(batch)), batch)
             )
-          case ApprovalDecision.Denied(reason) =>
-            val denied = RunEvent.ToolDenied(call, reason)
+          case refusal =>
+            val (event, content, stop) = refusal match
+              case ApprovalResult.Unavailable(reason) =>
+                (
+                  RunEvent.ApprovalUnavailable(cmd, call, reason),
+                  ToolResultContent.ApprovalUnavailable(reason),
+                  StopReason.ApprovalUnavailable(call, reason)
+                )
+              case ApprovalResult.Decided(ApprovalDecision.Denied(reason)) =>
+                (
+                  RunEvent.ToolDenied(call, reason),
+                  ToolResultContent.Denied(reason),
+                  StopReason.ToolDenied(call, reason)
+                )
+              case ApprovalResult.Decided(ApprovalDecision.Approved) => sys.error("unreachable")
             if spec.onDenial == DenialPolicy.Halt then
               val stillPending = inFlightOf(p).filterNot(_.command == cmd)
-              prependEvent(
-                denied,
-                finish(spec, recorded, Outcome.Stopped(StopReason.ToolDenied(call, reason)), stillPending)
-              )
+              prependEvent(event, finish(spec, recorded, Outcome.Stopped(stop), stillPending))
             else
               val batch = p.batch.map {
-                case BatchEntry.AwaitingApproval(`cmd`, c) =>
-                  BatchEntry.Answered(c, ToolResultContent.Denied(reason))
+                case BatchEntry.AwaitingApproval(`cmd`, c) => BatchEntry.Answered(c, content)
                 case e => e
               }
-              prependEvent(
-                denied,
-                settleBatch(spec, recorded.copy(phase = Phase.AwaitingTools(batch)), batch)
-              )
+              prependEvent(event, settleBatch(spec, recorded.copy(phase = Phase.AwaitingTools(batch)), batch))
       case Some(_) =>
         ignoreApproval(state, cmd, "the decision names a different call than the one requested")
       case None if state.approvals.exists(_.command == cmd) =>
@@ -380,14 +402,35 @@ object Machine:
   private def ignoreApproval(state: RunState, cmd: CommandId, reason: String): Transition =
     Transition(state, Vector.empty, Vector(RunEvent.ApprovalIgnored(cmd, reason)))
 
-  /** Continues the batch: waits while anything is executing or awaiting approval, otherwise completes it. */
+  /**
+   * Continues the batch. First fills free execution slots: queued calls are sent for execution, in the
+   * model's call order, while fewer than `maxConcurrentTools` are executing. A slot is held from
+   * `ExecuteTool` until the tool's outcome (or preparation failure) is observed, which the interpreter
+   * reports only once the operation is no longer running. Then waits while anything is queued, executing or
+   * awaiting approval, and otherwise completes the batch. Expects `state.phase` to be `AwaitingTools(batch)`.
+   */
   private def settleBatch(spec: AgentSpec, state: RunState, batch: Vector[BatchEntry]): Transition =
-    val outstanding = batch.exists {
-      case _: BatchEntry.Executing | _: BatchEntry.AwaitingApproval => true
-      case _ => false
+    val executing = batch.count(_.isInstanceOf[BatchEntry.Executing])
+    val init = (state, Vector.empty[BatchEntry], Vector.empty[Command], Vector.empty[RunEvent], executing)
+    val (next, filled, commands, events, _) = batch.foldLeft(init) {
+      case ((s, b, cmds, evs, running), BatchEntry.Queued(call))
+          if running < spec.budget.maxConcurrentTools =>
+        val id = CommandId(s.nextCommandId)
+        (
+          s.copy(nextCommandId = s.nextCommandId + 1, toolCalls = s.toolCalls + 1),
+          b :+ BatchEntry.Executing(id, call, started = false),
+          cmds :+ Command.ExecuteTool(id, call),
+          evs :+ RunEvent.ToolExecutionRequested(id, call),
+          running + 1
+        )
+      case ((s, b, cmds, evs, running), entry) => (s, b :+ entry, cmds, evs, running)
     }
-    if outstanding then Transition(state, Vector.empty, Vector.empty)
-    else completeBatch(spec, state, batch)
+    val outstanding = filled.exists {
+      case _: BatchEntry.Answered => false
+      case _ => true
+    }
+    if outstanding then Transition(next.copy(phase = Phase.AwaitingTools(filled)), commands, events)
+    else completeBatch(spec, next, filled)
 
   private def toolFinished(
       spec: AgentSpec,
@@ -507,8 +550,8 @@ object Machine:
   private def notYetStarted(p: Phase.AwaitingTools, cmd: CommandId): Option[ToolCall] =
     p.batch.collectFirst { case BatchEntry.Executing(`cmd`, call, false) => call }
 
-  private def executing(p: Phase.AwaitingTools, cmd: CommandId): Option[ToolCall] =
-    p.batch.collectFirst { case BatchEntry.Executing(`cmd`, call, _) => call }
+  private def startedTool(p: Phase.AwaitingTools, cmd: CommandId): Option[ToolCall] =
+    p.batch.collectFirst { case BatchEntry.Executing(`cmd`, call, true) => call }
 
   private def prependEvent(event: RunEvent, t: Transition): Transition = t.copy(events = event +: t.events)
 

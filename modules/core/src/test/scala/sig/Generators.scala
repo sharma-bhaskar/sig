@@ -67,7 +67,8 @@ object Generators:
     genJson.map(ToolResultContent.Output(_)),
     genText.map(ToolResultContent.Error(_)),
     genUnknownReason.map(ToolResultContent.OutcomeUnknown(_)),
-    genText.map(ToolResultContent.Denied(_))
+    genText.map(ToolResultContent.Denied(_)),
+    genText.map(ToolResultContent.ApprovalUnavailable(_))
   )
 
   val genMessage: Gen[Message] = Gen.oneOf(
@@ -97,6 +98,8 @@ object Generators:
     Gen.zip(genCommandId, Gen.option(genUsage)).map(Observation.ModelCompleted(_, _)),
     Gen.zip(genCommandId, genModelError).map(Observation.ModelFailed(_, _)),
     genCommandId.map(Observation.ToolStarted(_)),
+    Gen.zip(genCommandId, genText).map(Observation.ToolPreparationFailed(_, _)),
+    Gen.zip(genCommandId, genToolCall, genText).map(Observation.ApprovalUnavailable(_, _, _)),
     Gen.zip(genCommandId, genToolOutcome).map(Observation.ToolFinished(_, _)),
     Gen
       .zip(
@@ -116,6 +119,7 @@ object Generators:
       .zip(genToolCall, Gen.oneOf(ToolEffect.values.toSeq), genUnknownReason)
       .map((c, e, r) => Outcome.Stopped(StopReason.UnknownToolOutcome(c, e, r))),
     Gen.zip(genToolCall, genText).map((c, r) => Outcome.Stopped(StopReason.ToolDenied(c, r))),
+    Gen.zip(genToolCall, genText).map((c, r) => Outcome.Stopped(StopReason.ApprovalUnavailable(c, r))),
     Gen.zip(genText, Gen.choose(1, 5)).map((r, n) => Outcome.Failed(RunError.InvalidModelReply(r, n))),
     Gen.zip(genModelError, Gen.choose(1, 5)).map((e, n) => Outcome.Failed(RunError.ModelFailure(e, n))),
     genText.map(d => Outcome.Failed(RunError.InvalidInput(d))),
@@ -125,6 +129,8 @@ object Generators:
 
   val genRunEvent: Gen[RunEvent] = Gen.oneOf(
     Gen.zip(genCommandId, genToolCall).map(RunEvent.ToolExecutionStarted(_, _)),
+    Gen.zip(genCommandId, genToolCall, genText).map(RunEvent.ToolPreparationFailed(_, _, _)),
+    Gen.zip(genCommandId, genToolCall, genText).map(RunEvent.ApprovalUnavailable(_, _, _)),
     Gen.zip(genCommandId, genToolCall).map(RunEvent.ApprovalRequested(_, _)),
     Gen.zip(genCommandId, genToolCall).map(RunEvent.ApprovalGranted(_, _)),
     Gen.zip(genToolCall, genText).map(RunEvent.ToolDenied(_, _)),

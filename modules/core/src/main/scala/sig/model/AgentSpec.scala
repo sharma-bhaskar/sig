@@ -21,8 +21,8 @@ import JsonConfig.given
 import scala.concurrent.duration.*
 
 /**
- * Limits for one run (ADR-0006). The machine enforces the counts and the token limit before it issues a
- * command, so no command it emits can exceed them; the interpreter enforces concurrency and wall time.
+ * Limits for one run (ADR-0006). The machine enforces the counts, the token limit and tool concurrency before
+ * it issues a command, so no command it emits can exceed them; the interpreter enforces wall time.
  *
  * @param maxModelCalls
  *   every model invocation counts, including retries and rejected replies. At least 1.
@@ -30,7 +30,8 @@ import scala.concurrent.duration.*
  *   every tool execution counts; calls answered without running (unknown tool, denied) do not. 0 forbids tool
  *   execution: the first reply that wants to run a tool stops the run.
  * @param maxConcurrentTools
- *   enforced by the interpreter. At least 1.
+ *   tool executions in flight at once. The machine queues the rest of a batch and sends them, in the model's
+ *   call order, as executions finish. At least 1.
  * @param deadline
  *   wall time for the whole run, enforced by the interpreter through a `DeadlineReached` observation
  * @param maxTotalTokens

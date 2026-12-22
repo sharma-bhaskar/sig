@@ -87,27 +87,36 @@ AwaitingModel(cmd, attempt, inputEstimate, partial)
   │                                             unknown tool → error result
   │                                             Deny → Denied result (or halt, below)
   │                                             RequireApproval → RequestApproval
-  │                                             Auto → ExecuteTool
+  │                                             Auto → ExecuteTool while a slot is free, else Queued
   │                                           then: a Deny with halt policy → Finished(Stopped(ToolDenied));
   │                                           runnable calls over the tool budget → Finished(Stopped(
   │                                           BudgetExhausted(ToolCalls))); both before any command is issued
   ├─ ModelFailed(cmd, retryable) ───────────► AwaitingModel(attempt + 1) + CallModel, while attempts remain
   └─ ModelFailed(cmd, fatal or exhausted) ──► Finished(Failed(ModelFailure))
-AwaitingTools(batch: Executing | AwaitingApproval | Answered, in call order)
-  ├─ ApprovalDecided(a, exact call, Approved) ► entry Executing + ExecuteTool
+AwaitingTools(batch: Queued | Executing | AwaitingApproval | Answered, in call order)
+  ├─ ApprovalDecided(a, exact call, Approved) ► entry Queued (then slots are filled, below)
   ├─ ApprovalDecided(a, exact call, Denied) ─► Denied result; or, with halt policy,
   │                                           Finished(Stopped(ToolDenied)) + Abort(other pending)
+  ├─ ApprovalUnavailable(a, exact call) ────► ApprovalUnavailable result (not a denial; nothing runs); or,
+  │                                           with halt policy, Finished(Stopped(ApprovalUnavailable))
+  ├─ ToolPreparationFailed(cmd), unstarted ─► error result; the body never ran (not an execution outcome)
   ├─ ToolStarted(cmd), requested tool ─────► marked started + ToolExecutionStarted (the body may now run)
-  ├─ ToolFinished(cmd, Succeeded | Failed) ─► record result
+  ├─ ToolFinished(cmd, Succeeded | Failed),
+  │  started tool only ─────────────────────► record result
   ├─ ToolFinished(cmd, Unknown), report ───► structured OutcomeUnknown result; continue
   ├─ ToolFinished(cmd, Unknown), halt ─────► Finished(Stopped(UnknownToolOutcome)) + Abort(other pending)
   │                                           (halt: always for side effects, optional for read-only)
-  └─ when nothing is Executing or AwaitingApproval: results to transcript in call order,
+  ├─ after every change: Queued entries, in call order, get ExecuteTool while fewer than
+  │                       maxConcurrentTools are Executing (a slot is held until that tool's outcome)
+  └─ when every entry is Answered: results to transcript in call order,
                                               AwaitingModel + CallModel (if budgets allow)
 any non-terminal phase
   ├─ ApprovalDecided that matches no pending request, or names another call, or repeats a decision
   │                                         ► unchanged + ApprovalIgnored; authorizes nothing
   ├─ ToolFinished(cmd) for an unknown outcome► same phase; recorded once as a late settlement + ToolSettledLate
+  ├─ impossible execution transitions ──────► Finished(Failed(ProtocolViolation)): a ToolFinished for a tool
+  │                                           that never started, a ToolStarted after a preparation failure
+  │                                           or a second start, a preparation failure after the start
   ├─ DeadlineReached ───────────────────────► Finished(Stopped(BudgetExhausted(WallTime))) + Abort(in-flight)
   ├─ CancelRequested(source) ───────────────► Finished(Cancelled(source)) + Abort(in-flight)
   └─ anything else ─────────────────────────► Finished(Failed(ProtocolViolation)) + Abort(in-flight)
@@ -119,9 +128,10 @@ Finished(outcome, aborted)
 "If budgets allow": otherwise `Finished(Stopped(BudgetExhausted(ModelCalls | TotalTokens)))` with nothing in
 flight. In-flight work aborted at the finish is model calls, tool executions and approval requests. Only a tool whose
 start the machine accepted becomes `Unknown(AbortedInFlight)`; a requested tool that never started, and an
-approval request, ran nothing and leave nothing unknown.
+approval request, ran nothing and leave nothing unknown. A `Queued` call was never issued: it is not aborted and
+never runs.
 
-## 4. Effectful interpreter (increment 6: sequential, implemented)
+## 4. Effectful interpreter (increments 6–7: implemented, with bounded parallel tools)
 
 The interpreter performs the machine's commands and feeds their results back as observations. M0 ships the
 **live interpreter** (`sig.runtime.Interpreter`, used through `SigRuntime`); the **replay interpreter**, which feeds
@@ -134,11 +144,11 @@ recorded observations and checks commands against them, is increment 9.
   worker errors ────┘                                               ┌──────────────────────────────┐
                                                                     │ Sequencer (one fiber)        │
   model fiber ── chunks, completion ──┐                             │  owns RunState               │
-  tool worker ── ToolStarted request, ├─► bounded input queue ─────►│  journal → transition →      │
-                 ToolFinished          │                            │  dispatch → publish          │
+  tool launchers ─ start request,     ├─► bounded input queue ─────►│  journal → transition →      │
+   (≤ maxConcurrentTools) ToolFinished │                            │  dispatch → publish          │
   approval worker ── ApprovalDecided ─┘                             └──────┬──────────────┬────────┘
                                                         commands           │              │ events
-        CallModel → model fiber · ExecuteTool → tool queue ·  ◄────────────┘              ▼
+        CallModel → model fiber · ExecuteTool → launcher ·    ◄────────────┘              ▼
         RequestApproval → approval queue · Abort → teardown              bounded event channel → consumer
 ```
 
@@ -155,12 +165,19 @@ Workers never touch the state. They send observations through a bounded input qu
 | Worker | Performs | Reports |
 |---|---|---|
 | Model fiber (one per `CallModel`) | `ChatModel.stream` via `ModelObservations` | chunks, then `ModelCompleted` or `ModelFailed` |
-| Tool worker | `ExecuteTool`, one at a time in command order (parallel tools are increment 7) | a start request, then `ToolFinished` |
-| Approval worker | `RequestApproval`, one at a time | `ApprovalDecided` with the requested call attached |
+| Tool launcher (one per `ExecuteTool`) | prepares the call, asks to start, runs the body in the runtime supervisor, applies the tool's timeout | `ToolPreparationFailed`, or a start request then `ToolFinished` |
+| Approval worker | `RequestApproval`, one at a time | `ApprovalDecided`, or `ApprovalUnavailable` if the approver fails; the requested call attached |
 | Deadline timer | sleeps for `budget.deadline` | the control path |
 
 Correlation: every observation names the command it answers; the machine rejects anything that does not match
 an outstanding command (section 3.1), and approval decisions carry the exact requested call.
+
+**Memory.** The bounded queues bound only what is waiting between fibers. They do not bound a run's memory:
+the in-memory journal, the trace's commands and events, and the transcript grow with every observation (each
+streamed chunk is one), for as long as the run lasts. Budgets (model calls, tool calls, tokens, the deadline)
+limit that growth indirectly; nothing caps it directly. A long streaming run holds its whole journal until
+`result` is dropped. Durable, incremental journals are M1 (ADR-0010); until then, size budgets with this in
+mind.
 
 ### 4.2 Run termination is separate from event delivery
 
@@ -173,13 +190,17 @@ final class SigRuntime[F[_]]:
   def run(agent: Agent[F], input: Vector[Message]): Stream[F, RunEvent]   // closing it cancels the run
   def runToEnd(agent: Agent[F], input: Vector[Message]): F[RunResult]
 trait RunHandle[F[_]]:
-  def events: Stream[F, RunEvent]   // one consumer; may end early
+  def events: Stream[F, RunEvent]   // single consumer; may end early
   def result: F[RunResult]          // completes on every exit path
   def cancel: F[Unit]
 ```
 
 Releasing the handle while the run is active signals `Cancelled(ConsumerGone)` and waits for the run to finish;
 the outcome is recorded although no event reaches the departed consumer.
+
+**Single consumer.** `events` may be consumed once per run. A second subscription fails with
+`IllegalStateException` instead of silently splitting events between two consumers; the first is unaffected. To
+fan out, consume once and broadcast (for example with `fs2.concurrent.Topic`), or read `result.events`.
 
 ### 4.3 No deadlock on a full event channel
 
@@ -197,26 +218,63 @@ buffer space:
 
 ### 4.4 Commands issued versus effects started
 
-`ExecuteTool` means "may run", not "is running". Before running a body, the tool worker:
+`ExecuteTool` means "may run", not "is running". Before running a body, the tool's launcher:
 
-1. decodes and validates the arguments (`Tool.prepare`). A failure is reported as `ToolFinished(Failed)` and
-   the body never runs;
+1. decodes and validates the arguments (`Tool.prepare`). A failure is reported as `ToolPreparationFailed`, a
+   separate observation from any execution outcome, and the body never runs;
 2. sends a start request; the sequencer journals `ToolStarted(cmd)` and replies whether the machine accepted it;
 3. runs the body only on a positive reply.
 
-Because the sequencer accepts inputs one at a time, a cancel accepted before the start means the body never
-runs and the machine records the tool as not started (no unknown outcome); a start accepted before the cancel
-means the body may have run, and the machine records `Unknown(AbortedInFlight)`. This is what makes
-"cancellation before an approved operation starts" safe and accurate. `ModelCallRequested`,
+**The boundary.** The execution-start boundary is the sequencer's acceptance of `ToolStarted(cmd)`, which is a
+journal entry. Because the sequencer accepts inputs one at a time, every cancel, deadline or finish is
+unambiguously before or after it:
+
+| The run finished... | The body | The machine records |
+|---|---|---|
+| before the start was accepted (the start request is answered "no", or never read) | never runs | not started; nothing unknown |
+| after the start was accepted | may have run | `Unknown(AbortedInFlight)` |
+
+The second row over-approximates: between the reply and the body being supervised, a cancel can still prevent
+the body from running, and the record then shows an unknown outcome for a body that did not run. The reverse
+can never happen: no body runs without an accepted start. `StartBoundarySuite` places a cancel on each side of
+the boundary, and a randomized test checks soundness over 40 schedules. `ModelCallRequested`,
 `ToolExecutionRequested` and `ApprovalRequested` events mean issued; `ToolExecutionStarted` means started.
 
-### 4.5 Failures
+### 4.5 Bounded parallel tools and per-tool timeouts (increment 7)
 
-- Provider errors, approver errors (a denial), tool errors and argument errors are observations, not
-  interpreter failures.
+The concurrency bound is decided in the pure machine, not by a semaphore in the interpreter. In a batch, an
+allowed call (automatic, or once approved) is sent with `ExecuteTool` only while fewer than
+`maxConcurrentTools` are executing; the rest wait as `Queued` and are sent in the model's call order as slots
+free. So the bound is a property of the commands themselves, checked by property tests, and replay reproduces
+exactly which calls ran when.
+
+- **Slot release.** A slot is freed only by the tool's own `ToolFinished` or `ToolPreparationFailed`, and the
+  launcher reports `ToolFinished` only once the body has stopped. The interpreter also counts running bodies
+  and fails (`InterpreterFailure`) if the machine's bound were ever exceeded.
+- **Completion order** is whatever order the sequencer accepts `ToolFinished`s: the journal records it.
+  **Conversation order** is the model's: the batch's results reach the transcript in call order, each matched
+  by command id, whatever order they finished in.
+- **Approvals** are unchanged: an approval-required call becomes `Queued` only on an applied approval of that
+  exact call. Denied and unavailable calls are answered without running.
+- **Terminal decisions.** When the run finishes, no queued call is ever sent, in-flight launchers learn it
+  through the start reply, and teardown cancels running bodies.
+- **Timeouts** (`Tool.withTimeout`). When the timeout elapses the launcher cancels the body and waits for it
+  to stop; the slot stays held meanwhile. If the body was cancelled, the outcome is `Unknown(TimedOut)`: for a
+  side-effecting tool that halts the run with the effect unresolved, and it is never retried. If the body
+  could not be interrupted and finished anyway, its real outcome is reported. Stopping waiting for a body that
+  will not stop (abandonment) is increment 8.
+
+### 4.6 Failures
+
+- Provider errors, tool errors and argument errors are observations, not interpreter failures. An approver
+  that fails gives `ApprovalUnavailable`, recorded apart from a denial (event, result content, stop reason);
+  both prevent the call from running.
 - If the interpreter itself fails (an internal error, or the run is cancelled from outside its control path),
-  teardown still runs and `result` fails with `InterpreterFailure(partial trace, journal, cause)`. No outcome is
-  invented; the partial state shows what was in flight.
+  teardown still runs and `result` fails with `InterpreterFailure(partial, journal, unresolved, cause)`. No
+  outcome is invented. `unresolved` lists every tool whose effect may have happened and whose outcome is not
+  known: those the machine accepted as started and that had not finished, plus unknown outcomes not settled
+  since; `unresolvedSideEffects` picks the side-effecting ones. The snapshot it is computed from is updated
+  before any command of an observation is dispatched, so a start accepted just before the failure is included.
 
 ## 5. Ownership and lifecycle
 
@@ -226,9 +284,10 @@ the `Supervisor` that started it; it cannot be moved to another supervisor later
 | Resource | Owner | Released when |
 |---|---|---|
 | HTTP client pool (M1+) | `SigRuntime`, or the `Resource` that built the `ChatModel` | Application shutdown |
-| Tool body fibers | `SigRuntime`'s supervisor, started there from the beginning; the run holds only the fiber handle | Tool finishes; or the run's teardown cancels it and waits (increment 6); with a grace period and abandonment from increment 8 |
+| Tool body fibers | `SigRuntime`'s supervisor, started there from the beginning; the run holds only the fiber handles, by command id | Tool finishes; or its timeout or the run's teardown cancels it and waits (increments 6–7); with a grace period and abandonment from increment 8 |
+| Tool launchers (one per `ExecuteTool`) | The run-scoped supervisor | The tool's outcome is reported; or teardown cancels it (a launcher waiting for a timed-out body to stop waits with the teardown) |
 | Per-call tool resources | The tool body (`Resource.use` inside it) | The call ends or is cancelled |
-| Run: sequencer, workers, deadline timer, model fiber, queues, event channel | The `RunHandle` resource (a run-scoped supervisor) | The run finishes, or the handle is released |
+| Run: sequencer, approval worker, deadline timer, model fiber, queues, event channel | The `RunHandle` resource (a run-scoped supervisor) | The run finishes, or the handle is released |
 | Provider response stream | The model fiber (`ChatModel.stream` acquires inside the stream) | Response complete, error, or the fiber is cancelled |
 | `RunResult` | The caller | Plain data |
 
@@ -251,7 +310,9 @@ Neither cancellation nor a timeout can stop code that is uncancelable or does no
 2. Sig-owned resources are finalized: model streams cancelled, timers stopped, the channel closed.
 3. Every in-flight tool fiber receives cancellation.
 4. Sig stops waiting for a cooperative tool after `cancelGrace` (default 5 s), and the run finishes.
-5. A per-tool timeout stops Sig waiting; it does not stop the tool. The result is `Unknown(TimedOut)`.
+5. A per-tool timeout cancels the tool. Until increment 8 Sig then waits for it to stop, holding its slot, so
+   an uninterruptible body delays the outcome; from increment 8 Sig stops waiting after the grace period. The
+   result is `Unknown(TimedOut)` unless the body finished anyway.
 
 **Depends on the tool**
 
