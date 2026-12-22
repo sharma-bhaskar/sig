@@ -16,7 +16,7 @@
 
 package sig.examples
 
-// README quickstart: keep the two in step (CI runs this file).
+// snippet:quickstart
 import cats.effect.{IO, IOApp}
 import io.circe.{Codec, Json}
 import io.circe.syntax.*
@@ -57,3 +57,4 @@ object Quickstart extends IOApp.Simple:
         _ <- IO.println(s"Outcome: ${result.outcome}")
       yield ()
     }
+// end:quickstart

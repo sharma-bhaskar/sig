@@ -1,4 +1,4 @@
-# Sig roadmap
+# SIG roadmap
 
 Status: draft, 2026-12-20. A hypothesis, not a commitment. Each milestone ends with a review that may reorder
 or cut what follows. Durations are estimates for two engineers and will be revised after M0.
@@ -14,6 +14,18 @@ or cut what follows. Durations are estimates for two engineers and will be revis
 | **M4** | Release 0.1.0 | Docs site with compiled examples; `sig-testkit` published; MiMa baseline; nightly live smoke tests with a spend cap | 2 weeks |
 
 Not in V0: embeddings, retrieval, MCP, OpenTelemetry, persistence, multi-agent composition.
+
+**Model independence.** The target is that developers use the model they prefer: OpenAI, Anthropic, Google
+Gemini, DeepSeek, Mistral, Ollama and local models, OpenAI-compatible endpoints and custom models. Only the
+first two adapters are scheduled (M1, M3); the rest follow demand. docs/MODEL_INTEGRATION.md lists the SPI
+gaps to close first; the highest-impact ones, to decide in M1 with an ADR:
+
+- opaque, provider-tagged state on assistant turns (reasoning and thought signatures), journalled for replay;
+- a stop reason on completion (output cap, content filter, refusal);
+- error categories and retry-after hints, with backoff between retries;
+- typed per-call options and runtime capabilities (ADR-0009);
+- usage beyond input and output tokens (cached, reasoning);
+- multimodal message content (after M1).
 
 ## V1: production runtime (hypothesis)
 
@@ -36,7 +48,10 @@ Not in V0: embeddings, retrieval, MCP, OpenTelemetry, persistence, multi-agent c
 
 ## Decisions pending outside the milestones
 
-- [ ] Final project name, group id and domain (the working name "Sig" collides with outr/sigil).
+- [x] Project name: SIG, Scala Intelligence Gateway (decided 2026-12-22). No exact conflict found; "SIG" is a
+  common acronym, outr/sigil is a similarly named Scala agent library, and "AI gateway" is an established
+  product category (proxies), which the positioning must distinguish SIG from.
+- [ ] Maven group id and domain (currently the placeholder `io.github.sigruntime`).
 - [ ] Contribute to sttp-ai instead of a new library? Talk to its maintainers before M1.
 - [ ] Five design-partner teams to validate scope before M1.
 - [ ] Scala 3.3 LTS versus latest Scala 3 as the compile target (ADR-0001 proposes LTS).
