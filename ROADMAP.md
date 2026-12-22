@@ -1,23 +1,25 @@
 # SIG roadmap
 
-Status: draft, 2026-12-20. A hypothesis, not a commitment. Each milestone ends with a review that may reorder
-or cut what follows. Durations are estimates for two engineers and will be revised after M0.
+Status: draft, revised 2026-12-22 after M0. A hypothesis, not a commitment. Each milestone ends with a review that
+may reorder or cut what follows. The longer-term direction is in [docs/VISION.md](docs/VISION.md); this file holds
+the scheduled part.
 
 ## V0: execution model and first providers (target 0.1.0)
 
 | Milestone | Goal | Key exit criteria | Estimate |
 |---|---|---|---|
-| **M0** | Executable vertical slice of the execution model, offline only | See M0_PLAN.md | 4 weeks |
-| **M1** | Real providers and the open investigations | ADR-0011 and ADR-0012 decided; one first-party adapter (Anthropic or OpenAI) passing a shared conformance suite on recorded fixtures; `HttpPort` with http4s Ember; cancelling a run closes the HTTP connection (test server) | 3 to 4 weeks |
+| **M0** | Executable vertical slice of the execution model, offline only | See M0_PLAN.md. Done; see docs/M0_RETROSPECTIVE.md | 4 weeks (took longer) |
+| **M1** | Real providers and the open investigations | See M1_PLAN.md: SPI gaps closed first; an OpenAI-compatible adapter passing a shared conformance suite on fixtures; `HttpPort` with http4s Ember; cancelling a run closes the HTTP connection (test server); ADR-0011 and ADR-0012 decided | 4 to 5 weeks |
 | **M2** | Structured output and schemas | Typed final output `Agent[O]` with decode retry; schemas from the module chosen in ADR-0011 pass both providers' validation | 2 weeks |
-| **M3** | Second provider and adapter modules | Second first-party adapter or a verified sttp-ai adapter; provider options (ADR-0009) for prompt caching and reasoning settings | 2 to 3 weeks |
+| **M3** | Second provider and adapter modules | Native Anthropic adapter, or a verified sttp-ai adapter; provider options (ADR-0009) for prompt caching and reasoning settings | 2 to 3 weeks |
 | **M4** | Release 0.1.0 | Docs site with compiled examples; `sig-testkit` published; MiMa baseline; nightly live smoke tests with a spend cap | 2 weeks |
 
 Not in V0: embeddings, retrieval, MCP, OpenTelemetry, persistence, multi-agent composition.
 
 **Model independence.** The target is that developers use the model they prefer: OpenAI, Anthropic, Google
 Gemini, DeepSeek, Mistral, Ollama and local models, OpenAI-compatible endpoints and custom models. Only the
-first two adapters are scheduled (M1, M3); the rest follow demand. docs/MODEL_INTEGRATION.md lists the SPI
+first two adapters are scheduled: OpenAI-compatible (M1), which also reaches DeepSeek, Ollama and other
+compatible servers, and native Anthropic (M3); the rest follow demand. docs/MODEL_INTEGRATION.md lists the SPI
 gaps to close first; the highest-impact ones, to decide in M1 with an ADR:
 
 - opaque, provider-tagged state on assistant turns (reasoning and thought signatures), journalled for replay;
