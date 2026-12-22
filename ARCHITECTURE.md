@@ -1,14 +1,17 @@
-# Sig architecture
+# SIG architecture
 
 Status: M0 in progress. Sections 2–3 are implemented (increments 1–2). Sections 4–8 describe the design for
-increments 3–9 and will be revised as those land. "Sig" is a working name (see ROADMAP.md). No public
-interface is frozen.
+increments 3–9 and will be revised as those land. SIG stands for Scala Intelligence Gateway; the Maven group id
+and domain are not final (see ROADMAP.md). No public interface is frozen.
 
 ## 1. Positioning
 
-Sig is a Typelevel-native runtime for executing LLM agents: inspectable, bounded, cancellable and replayable.
-It is not a general-purpose LLM framework. Provider breadth, RAG and integrations stay elsewhere
-(llm4s, sttp-ai, provider SDKs) and can plug in through the provider SPI (ADR-0012).
+SIG (Scala Intelligence Gateway) is a model-agnostic, type-safe AI agent framework and execution runtime for
+Scala, built on Cats Effect and FS2. Its differentiation is the execution model: typed tools, controlled
+execution, honest cancellation and deterministic replay, independent of the model provider. Developers bring
+the model they prefer through the provider SPI (`ChatModel`); docs/MODEL_INTEGRATION.md reviews the target
+providers against it. Despite the name, SIG is not an API gateway or proxy, and RAG and other integrations
+stay out of scope (existing libraries such as llm4s and sttp-ai can plug in through the SPI, ADR-0012).
 
 What M0 must prove: an agent run can be modelled as a pure state machine, driven by an effectful interpreter
 that owns every resource, enforces budgets, handles cancellation honestly and replays offline without

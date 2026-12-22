@@ -75,7 +75,7 @@ jobs:
 
       - name: Run the examples
         if: matrix.java == 'temurin@17' && matrix.os == 'ubuntu-22.04'
-        run: sbt 'project ${{ matrix.project }}' '++ ${{ matrix.scala }}' examples/run 'examples/runMain sig.examples.PureMachineDemo' 'examples/runMain sig.examples.Quickstart'
+        run: sbt 'project ${{ matrix.project }}' '++ ${{ matrix.scala }}' examples/run 'examples/runMain sig.examples.PureMachineDemo' 'examples/runMain sig.examples.Quickstart' 'examples/runMain sig.examples.TypedTools' 'examples/runMain sig.examples.CustomModel' 'examples/runMain sig.examples.BudgetsAndCancellation' 'examples/runMain sig.examples.TestingAndReplay'
 
       - name: Make target directories
         if: github.event_name != 'pull_request' && (startsWith(github.ref, 'refs/tags/v'))

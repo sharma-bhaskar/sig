@@ -1,6 +1,6 @@
 import org.typelevel.sbt.gha.{Permissions, PermissionValue}
 
-// Working name: the organization and package will change when the project is renamed (see ROADMAP.md).
+// SIG: Scala Intelligence Gateway. The group id is a placeholder until a domain is chosen (see ROADMAP.md).
 ThisBuild / tlBaseVersion := "0.0"
 ThisBuild / organization := "io.github.sigruntime"
 ThisBuild / organizationName := "Sig contributors"
@@ -24,7 +24,11 @@ ThisBuild / githubWorkflowBuildPostamble += WorkflowStep.Sbt(
   List(
     "examples/run",
     "examples/runMain sig.examples.PureMachineDemo",
-    "examples/runMain sig.examples.Quickstart"
+    "examples/runMain sig.examples.Quickstart",
+    "examples/runMain sig.examples.TypedTools",
+    "examples/runMain sig.examples.CustomModel",
+    "examples/runMain sig.examples.BudgetsAndCancellation",
+    "examples/runMain sig.examples.TestingAndReplay"
   ),
   name = Some("Run the examples"),
   cond = Some("matrix.java == 'temurin@17' && matrix.os == 'ubuntu-22.04'")
@@ -102,5 +106,8 @@ lazy val examples = project
     run / fork := true,
     // Unpublished: no API docs (and IOApp's inherited docs carry links scaladoc cannot resolve).
     Compile / doc / sources := Seq.empty,
-    libraryDependencies += "io.circe" %% "circe-parser" % circeVersion
+    libraryDependencies ++= Seq(
+      "io.circe" %% "circe-parser" % circeVersion,
+      "org.scalameta" %% "munit" % munitVersion % Test
+    )
   )

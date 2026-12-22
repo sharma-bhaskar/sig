@@ -29,7 +29,8 @@ Refinements from the review:
 | 6. Sequential interpreter | Done, reviewed | Increment 6: sequential Cats Effect interpreter |
 | Refinements, and 7. Parallel tools and timeouts | Done, reviewed | Increment 7: bounded parallel tools and per-tool timeouts |
 | 8. Cancellation, finalization and abandonment | Done, merged | Increment 8: cancellation, finalization and abandonment |
-| Type safety and quickstart | Done, awaiting review | Type safety: strict equality, typed validation errors; README quickstart |
+| Type safety and quickstart | Done, merged | Type safety: strict equality, typed validation errors; README quickstart |
+| Identity, README and model-integration review | Done, awaiting review | Docs: SIG identity, developer README, model integration review |
 | 9–10 | Not started | |
 
 Deviations so far, each reflected in ARCHITECTURE.md:
