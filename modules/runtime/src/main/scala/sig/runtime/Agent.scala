@@ -74,7 +74,12 @@ object Agent:
       onDenial: DenialPolicy = DenialPolicy.ReportToModel
   ): Either[String, Agent[F]] =
     val badTimeouts = tools.collect { case t if t.timeout.exists(_.length <= 0) => t.name.value }
+    val uninterruptibleTimeouts = tools.collect {
+      case t if t.timeout.nonEmpty && t.spec.cancellation == CancellationMode.Uninterruptible => t.name.value
+    }
     if badTimeouts.nonEmpty then Left(s"tool timeouts must be positive: ${badTimeouts.mkString(", ")}")
+    else if uninterruptibleTimeouts.nonEmpty then
+      Left(s"an uninterruptible tool cannot have a timeout: ${uninterruptibleTimeouts.mkString(", ")}")
     else
       AgentSpec
         .of(instructions, tools.map(_.spec), budget, retry, onDenial)

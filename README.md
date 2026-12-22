@@ -2,9 +2,11 @@
 
 A Typelevel-native runtime for executing LLM agents: inspectable, bounded, cancellable and replayable.
 
-Pre-release, not yet published. Implemented so far (M0 increments 0–7): the pure execution state machine, the
+Pre-release, not yet published. Implemented so far (M0 increments 0–8): the pure execution state machine, the
 provider and tool SPI, a scripted model for offline tests, and a Cats Effect interpreter with bounded parallel
-tools and per-tool timeouts. Cancellation grace periods, replay and real providers are in progress. Read in this order:
+tools, per-tool timeouts, cancellation grace periods and tracked abandonment. Replay and real providers are in
+progress. Sig cannot forcibly stop blocking or uncancelable code, and runtime shutdown is not bounded
+(ARCHITECTURE.md section 6.3). Read in this order:
 
 1. [ARCHITECTURE.md](ARCHITECTURE.md): the execution model and its guarantees
 2. [docs/adr/](docs/adr/README.md): architecture decision records

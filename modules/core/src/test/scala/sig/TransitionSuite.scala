@@ -423,7 +423,8 @@ class TransitionSuite extends munit.FunSuite:
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", refund))),
       ModelCompleted(cmd(1), None),
       ToolStarted(cmd(2)),
-      ToolFinished(cmd(2), ToolOutcome.Unknown(UnknownReason.TimedOut))
+      ToolTimedOut(cmd(2)),
+      ToolAbandoned(cmd(2))
     )
     val finished = Machine.run(spec, obs).state
     val t = Machine.transition(spec, finished, ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True)))
@@ -439,7 +440,8 @@ class TransitionSuite extends munit.FunSuite:
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", refund))),
       ModelCompleted(cmd(1), None),
       ToolStarted(cmd(2)),
-      ToolFinished(cmd(2), ToolOutcome.Unknown(UnknownReason.TimedOut)),
+      ToolTimedOut(cmd(2)),
+      ToolAbandoned(cmd(2)),
       ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.fromString("refunded"))),
       ToolFinished(cmd(2), ToolOutcome.Failed("duplicate report"))
     )
@@ -447,7 +449,7 @@ class TransitionSuite extends munit.FunSuite:
       state.lateSettlements,
       Vector(LateSettlement(cmd(2), call("c1", refund), ToolOutcome.Succeeded(Json.fromString("refunded"))))
     )
-    assert(ts.drop(5).forall(t => t.commands.isEmpty && t.events.isEmpty))
+    assert(ts.drop(7).forall(t => t.commands.isEmpty && t.events.isEmpty))
 
   test("a preparation failure answers the call with an error; it is not an execution outcome"):
     val (state, ts) = steps(
@@ -501,7 +503,8 @@ class TransitionSuite extends munit.FunSuite:
       ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
       ModelCompleted(cmd(1), None),
       ToolStarted(cmd(2)),
-      ToolFinished(cmd(2), ToolOutcome.Unknown(UnknownReason.Abandoned)),
+      ToolTimedOut(cmd(2)),
+      ToolAbandoned(cmd(2)),
       ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True))
     )
     assert(
@@ -511,11 +514,125 @@ class TransitionSuite extends munit.FunSuite:
     )
     assertEquals(
       ts.last.events,
-      Vector(RunEvent.ToolSettledLate(cmd(2), call("c1", search), ToolOutcome.Succeeded(Json.True)))
+      Vector(RunEvent.ToolTerminated(cmd(2), call("c1", search), ToolOutcome.Succeeded(Json.True)))
     )
     assertEquals(state.outcome, None)
     // The model is not told; the settlement is recorded for inspection only.
     assertEquals(ts.last.commands, Vector.empty)
+
+  // ---- execution lifecycle (increment 8) ----
+
+  private def lifecycleOf(state: RunState, c: Int): Option[ExecutionStatus] =
+    state.executions.find(_.command == cmd(c)).map(_.status)
+
+  test("cancellation requested, completed and abandoned are distinct, and the lifecycle only moves forwards"):
+    val prefix = Vector(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
+      ModelCompleted(cmd(1), None),
+      ToolStarted(cmd(2))
+    )
+    val running = Machine.run(spec, prefix).state
+    assertEquals(lifecycleOf(running, 2), Some(ExecutionStatus.Running))
+    val requested = Machine.run(spec, prefix :+ ToolTimedOut(cmd(2)))
+    assertEquals(
+      lifecycleOf(requested.state, 2),
+      Some(ExecutionStatus.CancelRequested(UnknownReason.TimedOut))
+    )
+    assert(requested.events.last.isInstanceOf[RunEvent.ToolCancellationRequested])
+    assertEquals(requested.state.outcome, None) // still waiting: the call is not answered yet
+    // Completed: the body stopped within the grace period.
+    val completed = Machine.run(
+      spec,
+      prefix ++ Vector(
+        ToolTimedOut(cmd(2)),
+        ToolFinished(cmd(2), ToolOutcome.Unknown(UnknownReason.TimedOut))
+      )
+    )
+    assertEquals(
+      lifecycleOf(completed.state, 2),
+      Some(ExecutionStatus.Terminated(ToolOutcome.Unknown(UnknownReason.TimedOut)))
+    )
+    // Abandoned: Sig stopped waiting; the body may still run.
+    val abandoned = Machine.run(spec, prefix ++ Vector(ToolTimedOut(cmd(2)), ToolAbandoned(cmd(2))))
+    assertEquals(lifecycleOf(abandoned.state, 2), Some(ExecutionStatus.Abandoned(UnknownReason.TimedOut)))
+    assert(abandoned.events.contains(RunEvent.ToolAbandoned(cmd(2), call("c1", search))))
+    // Abandoning without a cancellation, or timing out twice, are impossible transitions.
+    def violation(obs: Observation*) = Machine.run(spec, prefix ++ obs).state.outcome.exists {
+      case Outcome.Failed(_: RunError.ProtocolViolation) => true
+      case _ => false
+    }
+    assert(violation(ToolAbandoned(cmd(2))))
+    assert(violation(ToolTimedOut(cmd(2)), ToolTimedOut(cmd(2))))
+    // A body that terminated cannot finish again while the run is active.
+    assert(
+      violation(
+        ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True)),
+        ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True))
+      )
+    )
+
+  test("an abandoned execution keeps its slot, across batches, until it terminates"):
+    val one = AgentSpec
+      .of(tools = Vector(searchSpec), budget = Budget.default.copy(maxConcurrentTools = 1))
+      .fold(sys.error, identity)
+    val (state, ts) = stepsWith(
+      one,
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", search))),
+      ModelCompleted(cmd(1), None),
+      ToolStarted(cmd(2)),
+      ToolTimedOut(cmd(2)),
+      ToolAbandoned(cmd(2)), // answered as unknown; the next model call is issued
+      ModelChunkReceived(cmd(3), ModelChunk.ToolCallChunk(call("c2", search))),
+      ModelCompleted(cmd(3), None), // the only slot is still held by c1: c2 waits
+      ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True)) // c1 stops: c2 is sent
+    )
+    assert(ts(7).commands.isEmpty, "no execution while the abandoned body holds the slot")
+    assertEquals(ts(8).commands, Vector(Command.ExecuteTool(cmd(4), call("c2", search))))
+    assertEquals(
+      ts(8).events.head,
+      RunEvent.ToolTerminated(cmd(2), call("c1", search), ToolOutcome.Succeeded(Json.True))
+    )
+    assertEquals(state.lateSettlements.map(_.command), Vector(cmd(2)))
+
+  test("a termination with an unknown outcome settles nothing: the side effect stays unresolved"):
+    val (state, _) = steps(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", refund))),
+      ModelCompleted(cmd(1), None),
+      ToolStarted(cmd(2)),
+      CancelRequested(CancelSource.Caller),
+      ToolFinished(cmd(2), ToolOutcome.Unknown(UnknownReason.AbortedInFlight)) // cancellation completed
+    )
+    assertEquals(
+      lifecycleOf(state, 2),
+      Some(ExecutionStatus.Terminated(ToolOutcome.Unknown(UnknownReason.AbortedInFlight)))
+    )
+    assertEquals(state.lateSettlements, Vector.empty)
+    assertEquals(state.unresolvedSideEffects.map(_.command), Vector(cmd(2)))
+
+  test("after the finish, an aborted execution can be abandoned and later terminate; the outcome is frozen"):
+    val (state, ts) = steps(
+      Started(hello),
+      ModelChunkReceived(cmd(1), ModelChunk.ToolCallChunk(call("c1", refund))),
+      ModelCompleted(cmd(1), None),
+      ToolStarted(cmd(2)),
+      DeadlineReached,
+      ToolAbandoned(cmd(2)),
+      ToolFinished(cmd(2), ToolOutcome.Succeeded(Json.True))
+    )
+    val stopped = Outcome.Stopped(StopReason.BudgetExhausted(BudgetLimit.WallTime))
+    assertEquals(ts(4).state.outcome, Some(stopped))
+    assertEquals(
+      lifecycleOf(ts(4).state, 2),
+      Some(ExecutionStatus.CancelRequested(UnknownReason.AbortedInFlight))
+    )
+    assertEquals(lifecycleOf(ts(5).state, 2), Some(ExecutionStatus.Abandoned(UnknownReason.AbortedInFlight)))
+    assertEquals(state.outcome, Some(stopped))
+    assert(ts.drop(5).forall(t => t.commands.isEmpty && t.events.isEmpty))
+    assertEquals(lifecycleOf(state, 2), Some(ExecutionStatus.Terminated(ToolOutcome.Succeeded(Json.True))))
+    assertEquals(state.unresolvedSideEffects, Vector.empty)
 
   test("a tool aborted by cancellation can still settle after the run finished"):
     val (state, _) = steps(

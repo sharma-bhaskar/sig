@@ -27,8 +27,9 @@ Refinements from the review:
 | 4. Policies and approval | Done | Increment 4: tool policies and approval in the machine |
 | 5. Typed tools and scripted provider | Done | Increment 5: provider SPI, typed tools and the scripted model |
 | 6. Sequential interpreter | Done, reviewed | Increment 6: sequential Cats Effect interpreter |
-| Refinements, and 7. Parallel tools and timeouts | Done, awaiting review | Increment 7: bounded parallel tools and per-tool timeouts |
-| 8–10 | Not started | |
+| Refinements, and 7. Parallel tools and timeouts | Done, reviewed | Increment 7: bounded parallel tools and per-tool timeouts |
+| 8. Cancellation, finalization and abandonment | Done, awaiting review | Increment 8: cancellation, finalization and abandonment |
+| 9–10 | Not started | |
 
 Deviations so far, each reflected in ARCHITECTURE.md:
 
@@ -57,6 +58,14 @@ Deviations so far, each reflected in ARCHITECTURE.md:
   operation is active); an uncancelable body therefore reports its real outcome when it finishes instead of
   "keeps running and settles later". That case needs abandonment and moves to increment 8. The timeout is
   `Tool.withTimeout`, runtime configuration, not part of `ToolSpec`.
+- Increment 8: the execution lifecycle (`Running`, `CancelRequested`, `Abandoned`, `Terminated`) is in the
+  pure machine, driven by new `ToolTimedOut` and `ToolAbandoned` observations, rather than only in the
+  interpreter. `ToolSettledLate` became `ToolTerminated`, plus `ToolCancellationRequested` and `ToolAbandoned`
+  events. An abandoned execution keeps its run-level slot until it terminates, and a new runtime-level permit
+  (`RuntimeConfig.maxToolBodies`) bounds bodies across runs (ADR-0018). `RunHandle.settled` is new. Sig does
+  not "transfer survivors": bodies are owned by the runtime from the start, and a keeper records late
+  terminations. An uninterruptible tool cannot have a timeout. The plan's "a consumer that stops pulling
+  cancels the run" and the deadline and full-input-queue cases were already covered in increment 6.
 - Review refinements before increment 7: `ToolPreparationFailed` (separate from execution outcomes) and
   impossible execution transitions rejected by the machine; `ApprovalUnavailable` distinct from a denial;
   enforced single-consumer events; `InterpreterFailure.unresolved`; the start boundary defined and tested;

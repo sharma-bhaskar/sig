@@ -113,12 +113,24 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
       1 -> Gen.const(DeadlineReached),
       1 -> genCancelSource.map(CancelRequested(_))
     )
-    val settleable = state.unknownOutcomes.map(_.command) ++ (state.phase match
-      case Phase.Finished(_, unresolved) => unresolved.collect { case InFlight.ToolExecution(c, _, _) => c }
-      case _ => Vector.empty)
-    val late = Option.when(settleable.nonEmpty)(
-      Gen.zip(Gen.oneOf(settleable), genToolOutcome).map(ToolFinished(_, _))
+    // Executions that may still report: abandoned ones (any phase), and, after the finish, those aborted.
+    val lingering = state.executions.collect {
+      case e if e.isAbandoned || (state.isFinished && !e.isTerminated) => e
+    }
+    val lifecycle = lingering.map { e =>
+      e.status match
+        case _: ExecutionStatus.CancelRequested =>
+          Gen.frequency(
+            1 -> Gen.const(ToolAbandoned(e.command)),
+            2 -> genToolOutcome.map(ToolFinished(e.command, _))
+          )
+        case _ => genToolOutcome.map(ToolFinished(e.command, _))
+    }
+    // Stray reports for commands whose outcome is unknown, whatever their lifecycle.
+    val stray = Option.when(state.unknownOutcomes.nonEmpty)(
+      Gen.zip(Gen.oneOf(state.unknownOutcomes.map(_.command)), genToolOutcome).map(ToolFinished(_, _))
     )
+    val late = Option.when(lifecycle.nonEmpty)(Gen.oneOf(lifecycle).flatMap(identity)).toList ++ stray.toList
     val valid: Gen[Observation] = state.phase match
       case Phase.NotStarted =>
         Gen.frequency(
@@ -145,9 +157,18 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
         val awaiting = batch.collect { case BatchEntry.AwaitingApproval(c, call) => (c, call) }
         val unstarted = batch.collect { case BatchEntry.Executing(c, _, false) => c }
         val running = batch.collect { case BatchEntry.Executing(c, _, true) => c }
-        val finishes = Option.when(running.nonEmpty)(
-          8 -> Gen.zip(Gen.oneOf(running), genToolOutcome).map(ToolFinished(_, _))
+        val cancelling = running.filter(c =>
+          state.executions.exists(e =>
+            e.command == c && e.status.isInstanceOf[ExecutionStatus.CancelRequested]
+          )
         )
+        val finishes = Option.when(running.nonEmpty)(
+          8 -> Gen.frequency(
+            6 -> Gen.zip(Gen.oneOf(running), genToolOutcome).map(ToolFinished(_, _)),
+            2 -> Gen.oneOf(running).map(ToolTimedOut(_)) // invalid unless still running
+          )
+        )
+        val abandons = Option.when(cancelling.nonEmpty)(4 -> Gen.oneOf(cancelling).map(ToolAbandoned(_)))
         // Mostly starts, sometimes preparation failures, rarely an impossible finish of an unstarted tool.
         val starts = Option.when(unstarted.nonEmpty)(
           8 -> Gen.frequency(
@@ -158,13 +179,13 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
         )
         val decisions = Option.when(awaiting.nonEmpty)(8 -> Gen.oneOf(awaiting).flatMap(genDecision))
         Gen.frequency(
-          (finishes.toList ++ starts.toList ++ decisions.toList :+ (1 -> genStrayDecision(state)))*
+          (finishes.toList ++ abandons.toList ++ starts.toList ++ decisions.toList :+
+            (1 -> genStrayDecision(state)))*
         )
       case _: Phase.Finished => genObservation
     Gen.frequency(
       (List(30 -> valid, 2 -> signals, 1 -> genObservation, 1 -> genStrayDecision(state)) ++ late
-        .map(4 -> _)
-        .toList)*
+        .map(6 -> _))*
     )
 
   private val genApprovalDecision: Gen[ApprovalDecision] =
@@ -417,8 +438,66 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
       stepsOf(obs, s).forall { case (_, _, t) =>
         t.state.phase match
           case Phase.AwaitingTools(batch) =>
-            batch.count(_.isInstanceOf[BatchEntry.Executing]) <= s.budget.maxConcurrentTools
+            batch.count(_.isInstanceOf[BatchEntry.Executing]) + t.state.abandonedRunning.size <=
+              s.budget.maxConcurrentTools
           case _ => true
+      }
+    }
+
+  // ---- execution lifecycle (increment 8) ----
+
+  private def rank(status: ExecutionStatus): Int = status match
+    case ExecutionStatus.Running => 0
+    case _: ExecutionStatus.CancelRequested => 1
+    case _: ExecutionStatus.Abandoned => 2
+    case _: ExecutionStatus.Terminated => 3
+
+  property("an execution's lifecycle only moves forwards, and a terminated one never changes"):
+    forAll(genConcurrencyCase) { (s, obs) =>
+      stepsOf(obs, s).forall { case (before, _, t) =>
+        before.executions.forall { b =>
+          t.state.executions.find(_.command == b.command).exists { a =>
+            rank(a.status) >= rank(b.status) && (!b.isTerminated || a == b)
+          }
+        }
+      }
+    }
+
+  property("only a started tool has an execution, and every started tool has one"):
+    forAll(genConcurrencyCase) { (s, obs) =>
+      val trace = Machine.run(s, obs)
+      val accepted = trace.events.collect { case RunEvent.ToolExecutionStarted(c, _) => c }
+      trace.state.executions.map(_.command) == accepted
+    }
+
+  property(
+    "once the run finishes, no execution is Running: each was cancel-requested, abandoned or terminated"
+  ):
+    forAll(genConcurrencyCase) { (s, obs) =>
+      val state = Machine.run(s, obs).state
+      !state.isFinished || !state.executions.exists(_.status == ExecutionStatus.Running)
+    }
+
+  property("an unknown outcome is settled only by a known one; an unknown termination leaves it unresolved"):
+    forAll(genConcurrencyCase) { (s, obs) =>
+      val state = Machine.run(s, obs).state
+      state.lateSettlements.forall(l => !l.outcome.isInstanceOf[ToolOutcome.Unknown]) &&
+      state.unknownOutcomes.forall { u =>
+        state.lateSettlements.exists(_.command == u.command) ||
+        u.effect == ToolEffect.ReadOnly || state.unresolvedSideEffects.contains(u)
+      }
+    }
+
+  property("an abandoned execution is unknown, and frees its slot only by terminating"):
+    forAll(genConcurrencyCase) { (s, obs) =>
+      stepsOf(obs, s).forall { case (before, o, t) =>
+        val abandonedNow = t.state.abandonedRunning.map(_.command).toSet
+        abandonedNow.forall(c => t.state.unknownOutcomes.exists(_.command == c)) &&
+        before.abandonedRunning.forall { e =>
+          abandonedNow.contains(e.command) || (o match
+            case ToolFinished(c, _) => c == e.command
+            case _ => false)
+        }
       }
     }
 
@@ -479,6 +558,7 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
           val (b, a) = (before, t.state)
           a.phase == b.phase && a.transcript == b.transcript && a.ledger == b.ledger && a.modelCalls == b.modelCalls &&
           a.toolCalls == b.toolCalls && a.unknownOutcomes == b.unknownOutcomes &&
+          a.executions.map(_.command) == b.executions.map(_.command) &&
           a.lateSettlements.startsWith(
             b.lateSettlements
           ) && a.lateSettlements.size - b.lateSettlements.size <= 1
@@ -704,6 +784,27 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
     assert(
       runs.exists((s, obs) => stepsOf(obs, s).exists((before, _, t) => queued(before) && t.state.isFinished))
     )
+
+  test("the lifecycle generator reaches every execution state, during and after the run"):
+    val runs = sampleOf(500, genConcurrencyCase)
+    val finals = runs.map((s, obs) => Machine.run(s, obs).state)
+    val all = runs.flatMap((s, obs) => stepsOf(obs, s).map(_._3.state))
+    def reached(p: RunState => Boolean, what: String) = assert(all.exists(p), what)
+    reached(
+      _.executions.exists(_.status == ExecutionStatus.CancelRequested(UnknownReason.TimedOut)),
+      "timed out"
+    )
+    reached(st => !st.isFinished && st.abandonedRunning.nonEmpty, "abandoned during the run")
+    reached(st => st.isFinished && st.abandonedRunning.nonEmpty, "abandoned after the finish")
+    assert(
+      runs.exists((s, obs) =>
+        stepsOf(obs, s).exists((b, _, t) =>
+          b.abandonedRunning.nonEmpty && t.events.exists(_.isInstanceOf[RunEvent.ToolTerminated])
+        )
+      ),
+      "an abandoned tool terminating during the run"
+    )
+    assert(finals.exists(_.lateSettlements.nonEmpty), "late settlement")
 
   test("the budgeted generator hits every enforceable limit"):
     val outcomes =

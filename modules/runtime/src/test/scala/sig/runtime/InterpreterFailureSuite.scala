@@ -17,7 +17,6 @@
 package sig.runtime
 
 import cats.effect.{Deferred, IO, Ref, Resource}
-import cats.effect.std.Supervisor
 import cats.syntax.all.*
 import fs2.Stream
 import io.circe.{Codec, Json}
@@ -63,8 +62,8 @@ class InterpreterFailureSuite extends CatsEffectSuite:
         case Command.ExecuteTool(_, `refundCall`) => Some(IO.raiseError(IllegalStateException("injected")))
         case _ => None
       }
-      outcome <- Supervisor[IO](await = false).use { tools =>
-        Interpreter.start(agent, hello, RuntimeConfig.default, tools, hooks).use { h =>
+      outcome <- SigRuntime.resource[IO]().use { rt =>
+        rt.startWith(agent, hello, hooks).use { h =>
           (h.events.compile.drain, h.result.attempt).tupled.map(_._2)
         }
       }

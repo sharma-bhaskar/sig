@@ -16,23 +16,36 @@
 
 package sig.runtime
 
-import cats.effect.{Async, Resource}
-import cats.effect.std.Supervisor
+import cats.effect.{Async, Ref, Resource, Unique}
+import cats.effect.std.{Semaphore, Supervisor}
 import cats.syntax.all.*
 import fs2.Stream
 import sig.machine.*
 import sig.model.*
 
+import scala.concurrent.duration.*
+
 /**
- * Sizes of a run's buffers. Both are bounded, so a slow consumer slows the run instead of growing memory
- * (ADR-0004).
+ * Runtime settings (ADR-0004, ADR-0005).
  *
  * @param eventBuffer
- *   events waiting for the consumer
+ *   events waiting for a run's consumer
  * @param inputBuffer
- *   observations waiting for the sequencer; a model stream that gets ahead of the run waits here
+ *   observations waiting for a run's sequencer; a model stream that gets ahead of the run waits here
+ * @param cancelGrace
+ *   how long Sig waits for a tool body to stop after asking it to (on its timeout, or when its run finishes)
+ *   before it stops waiting and records the execution as abandoned. Zero abandons at once.
+ * @param maxToolBodies
+ *   tool bodies that may be running at once across every run of this runtime, abandoned ones included. A body
+ *   holds its permit until it actually terminates, however long after its run that is, so abandoned
+ *   operations cannot accumulate without bound: when all permits are held, new tool starts wait.
  */
-final case class RuntimeConfig(eventBuffer: Int, inputBuffer: Int)
+final case class RuntimeConfig(
+    eventBuffer: Int,
+    inputBuffer: Int,
+    cancelGrace: FiniteDuration = 5.seconds,
+    maxToolBodies: Int = 64
+)
 
 object RuntimeConfig:
   val default: RuntimeConfig = RuntimeConfig(eventBuffer = 256, inputBuffer = 64)
@@ -53,10 +66,21 @@ trait RunHandle[F[_]]:
   def events: Stream[F, RunEvent]
 
   /**
-   * Completes once the run has finished and its resources are released: on success, failure, cancellation, a
-   * deadline, or a departed consumer. Fails with `InterpreterFailure` only if the interpreter itself failed.
+   * Completes once the run has finished: on success, failure, cancellation, a deadline, or a departed
+   * consumer. By then Sig's own resources are released and every tool body has either stopped or been
+   * abandoned after the grace period (an uninterruptible tool is waited for). Fails with `InterpreterFailure`
+   * only if the interpreter itself failed.
+   *
+   * A finished run does not mean every external operation has finished: see `state.abandonedRunning`.
    */
   def result: F[RunResult]
+
+  /**
+   * Completes once every execution of the run has terminated, abandoned ones included, with the same terminal
+   * outcome as `result` and the later terminations and settlements recorded. Has no time bound: an abandoned
+   * body may never stop. If the runtime shuts down first, completes with the record as it stands then.
+   */
+  def settled: F[RunResult]
 
   /**
    * Asks the run to stop with `Cancelled(Caller)`. Returns at once; `result` reports when it has stopped.
@@ -64,18 +88,31 @@ trait RunHandle[F[_]]:
   def cancel: F[Unit]
 
 /**
- * The application-lifetime owner of Sig's shared resources (ADR-0004). Tool bodies run as fibers of its
- * supervisor, not of the run, so that (from increment 8) a run can stop waiting for a tool that does not stop
- * when cancelled while the fiber stays owned. Releasing the runtime cancels any tool still running.
+ * The application-lifetime owner of Sig's shared resources (ADR-0004, ADR-0005).
+ *
+ * Tool bodies are started as fibers of the runtime's tool supervisor from the beginning, never of a run: a
+ * fiber cannot be moved between supervisors, and an abandoned body must stay owned after its run has ended.
+ * Releasing the runtime cancels every body still running and waits for each to stop. That wait has no bound:
+ * a body that cannot be interrupted delays shutdown until it finishes.
  */
-final class SigRuntime[F[_]: Async] private (toolSupervisor: Supervisor[F], config: RuntimeConfig):
+final class SigRuntime[F[_]: Async] private (
+    private[runtime] val host: Interpreter.Host[F],
+    config: RuntimeConfig
+):
 
   /**
    * Starts a run. The run lives until the resource is released: releasing it while the run is active cancels
    * the run with `Cancelled(ConsumerGone)` and waits for it to finish.
    */
   def start(agent: Agent[F], input: Vector[Message]): Resource[F, RunHandle[F]] =
-    Interpreter.start(agent, input, config, toolSupervisor, Interpreter.Hooks.none)
+    startWith(agent, input, Interpreter.Hooks.none)
+
+  private[runtime] def startWith(
+      agent: Agent[F],
+      input: Vector[Message],
+      hooks: Interpreter.Hooks[F]
+  ): Resource[F, RunHandle[F]] =
+    Interpreter.start(agent, input, config, host, hooks)
 
   /**
    * The run's events as a stream. Stopping the stream early (for example with `take`) cancels the run. Use
@@ -88,11 +125,28 @@ final class SigRuntime[F[_]: Async] private (toolSupervisor: Supervisor[F], conf
   def runToEnd(agent: Agent[F], input: Vector[Message]): F[RunResult] =
     start(agent, input).use(handle => Async[F].flatMap(handle.events.compile.drain)(_ => handle.result))
 
+  /** Tool bodies running now across all runs, abandoned ones included. At most `config.maxToolBodies`. */
+  def activeToolBodies: F[Long] = host.bodyPermits.available.map(config.maxToolBodies - _)
+
 object SigRuntime:
   def resource[F[_]: Async](config: RuntimeConfig = RuntimeConfig.default): Resource[F, SigRuntime[F]] =
-    val invalid = config.eventBuffer < 1 || config.inputBuffer < 1
-    Resource.eval(
-      if invalid then
-        Async[F].raiseError[Unit](IllegalArgumentException(s"buffers must be at least 1: $config"))
-      else Async[F].unit
-    ) *> Supervisor[F](await = false).map(new SigRuntime(_, config))
+    val problems = Vector(
+      Option.when(config.eventBuffer < 1 || config.inputBuffer < 1)(s"buffers must be at least 1"),
+      Option.when(config.cancelGrace < Duration.Zero)("cancelGrace must not be negative"),
+      Option.when(config.maxToolBodies < 1)("maxToolBodies must be at least 1")
+    ).flatten
+    for
+      _ <- Resource.eval(
+        Async[F]
+          .raiseError[Unit](IllegalArgumentException(s"${problems.mkString("; ")}: $config"))
+          .whenA(problems.nonEmpty)
+      )
+      // Released in reverse: tool bodies first (cancelled, and waited for without a bound), then the keepers
+      // (which may record the terminations that caused), then any settlement a keeper did not complete.
+      pending <- Resource.make(Ref.of[F, Map[Unique.Token, F[Unit]]](Map.empty))(
+        _.get.flatMap(_.values.toList.sequence_)
+      )
+      keepers <- Supervisor[F](await = false)
+      tools <- Supervisor[F](await = false)
+      permits <- Resource.eval(Semaphore[F](config.maxToolBodies.toLong))
+    yield new SigRuntime(Interpreter.Host(tools, keepers, permits, pending), config)
