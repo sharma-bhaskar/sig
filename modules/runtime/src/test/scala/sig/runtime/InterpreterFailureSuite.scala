@@ -74,6 +74,6 @@ class InterpreterFailureSuite extends CatsEffectSuite:
           assert(failure.getMessage.contains("injected"))
           // No outcome is invented: the partial state is unfinished and shows the lookup that had started.
           assertEquals(failure.partial.state.outcome, None)
-          assert(failure.journal.exists(_.observation.isInstanceOf[Observation.ToolStarted]))
+          assert(failure.journal.entries.exists(_.observation.isInstanceOf[Observation.ToolStarted]))
         case other => fail(s"expected an InterpreterFailure, got $other")
       assertEquals(counts, (1, 1, 0))

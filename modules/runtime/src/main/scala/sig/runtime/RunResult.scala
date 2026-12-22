@@ -16,19 +16,8 @@
 
 package sig.runtime
 
-import io.circe.derivation.ConfiguredCodec
 import sig.machine.*
 import sig.model.{AgentSpec, ToolEffect, UnknownReason}
-import sig.model.JsonConfig.given
-
-/**
- * One journalled observation. `sequence` is the order in which the run's sequencer accepted it, from 1: the
- * only order the machine sees (ARCHITECTURE.md section 4.1). `atEpochMillis` is informational; replay never
- * reads it.
- */
-final case class JournalEntry(sequence: Long, atEpochMillis: Long, observation: Observation)
-    derives ConfiguredCodec,
-      CanEqual
 
 /**
  * The result of a run that the machine finished.
@@ -36,17 +25,16 @@ final case class JournalEntry(sequence: Long, atEpochMillis: Long, observation: 
  * `trace` holds every command and event the machine produced and its final state. Events are always complete
  * here, whatever reached the event stream: delivery is best effort (ADR-0016).
  */
-final case class RunResult private (trace: Trace, journal: Vector[JournalEntry], outcome: Outcome)
-    derives CanEqual:
+final case class RunResult private (trace: Trace, journal: Journal, outcome: Outcome) derives CanEqual:
   def state: RunState = trace.state
 
   def events: Vector[RunEvent] = trace.events
   def commands: Vector[Command] = trace.commands
-  def observations: Vector[Observation] = journal.map(_.observation)
+  def observations: Vector[Observation] = journal.observations
 
 object RunResult:
   /** The result of a run, if the machine has finished it: a `RunResult` only ever holds a decided outcome. */
-  def finished(trace: Trace, journal: Vector[JournalEntry]): Option[RunResult] =
+  def finished(trace: Trace, journal: Journal): Option[RunResult] =
     trace.state.outcome.map(RunResult(trace, journal, _))
 
 /**
@@ -63,7 +51,7 @@ object RunResult:
  */
 final class InterpreterFailure(
     val partial: Trace,
-    val journal: Vector[JournalEntry],
+    val journal: Journal,
     val unresolved: Vector[UnknownOutcome],
     cause: Throwable
 ) extends RuntimeException(s"the Sig interpreter failed: ${cause.getMessage}", cause):

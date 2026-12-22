@@ -30,8 +30,9 @@ Refinements from the review:
 | Refinements, and 7. Parallel tools and timeouts | Done, reviewed | Increment 7: bounded parallel tools and per-tool timeouts |
 | 8. Cancellation, finalization and abandonment | Done, merged | Increment 8: cancellation, finalization and abandonment |
 | Type safety and quickstart | Done, merged | Type safety: strict equality, typed validation errors; README quickstart |
-| Identity, README and model-integration review | Done, awaiting review | Docs: SIG identity, developer README, model integration review |
-| 9–10 | Not started | |
+| Identity, README and model-integration review | Done, merged | Docs: SIG identity, developer README, model integration review |
+| 9. Journal and replay | Done, awaiting review | Increment 9: versioned journal and verified replay |
+| 10 | Not started | |
 
 Deviations so far, each reflected in ARCHITECTURE.md:
 
@@ -60,6 +61,11 @@ Deviations so far, each reflected in ARCHITECTURE.md:
   operation is active); an uncancelable body therefore reports its real outcome when it finishes instead of
   "keeps running and settles later". That case needs abandonment and moves to increment 8. The timeout is
   `Tool.withTimeout`, runtime configuration, not part of `ToolSpec`.
+- Increment 9: replay is a pure function (`Replay.run`) rather than a `ReplayInterpreter`, so no effect is
+  reachable during replay by construction. The journal moved from `sig-runtime` to `sig-core`, gained a
+  format header and per-entry command digests (SHA-256 of canonical JSON) instead of storing commands. The
+  header has no agent hash: divergence is found by the commands, at the first entry they differ. The
+  end-to-end property runs 40 generated scripts under `TestControl` rather than ScalaCheck in the testkit.
 - After increment 8: the build compiles with `-language:strictEquality` (data types derive `CanEqual`;
   functions, fibers and tools deliberately do not). Validation returns typed problems (`InvalidAgentSpec`,
   `InvalidAgent`, `InvalidRuntimeConfig`) instead of strings. `RunResult` carries its outcome, so

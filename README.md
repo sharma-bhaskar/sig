@@ -328,13 +328,18 @@ yield
   assert(result.outcome == Outcome.Succeeded("Refunded."))
   assert(asked.map(_.call.name) == Vector(ToolName("refund")))
 
-  // Replay: the journal of observations reproduces the run exactly, with no model, tool or clock.
-  assert(Machine.run(agent.spec, result.observations) == result.trace)
+  // Replay: the journal reproduces the run exactly, with no model, tool, approver or clock, and checks
+  // that the agent still issues the same commands at every step.
+  assert(Replay.run(agent.spec, result.journal).exists(_ == result.trace))
   // The journal is plain JSON, so it can be stored and replayed later.
   val stored = result.journal.asJson.noSpaces
-  val restored = decode[Vector[JournalEntry]](stored).map(_.map(_.observation))
-  assert(restored.map(Machine.run(agent.spec, _)).exists(_ == result.trace))
+  assert(decode[Journal](stored).flatMap(Replay.run(agent.spec, _)).exists(_ == result.trace))
 ```
+
+Replay checks behaviour, not just the outcome: at every step the agent must issue the same commands it issued
+when the run was recorded. If the agent changed since then (a tool removed, a policy changed), `Replay.run`
+returns `ReplayError.Divergence`, naming the first step where it now behaves differently. The journal has a
+format version, and contains prompts and tool outputs, so treat stored journals as sensitive data.
 
 SIG's own timing behaviour (timeouts, grace periods, deadlines) is tested with Cats Effect's `TestControl`
 on virtual time, and the state machine with property-based tests.

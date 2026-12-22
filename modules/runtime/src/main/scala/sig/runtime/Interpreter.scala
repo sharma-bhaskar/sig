@@ -103,8 +103,7 @@ private[runtime] object Interpreter:
   /** The sequencer's private loop state. */
   private final case class Loop(
       state: RunState,
-      sequence: Long,
-      journal: Vector[JournalEntry],
+      journal: Journal,
       commands: Vector[Command],
       events: Vector[RunEvent],
       delivering: Boolean
@@ -113,7 +112,7 @@ private[runtime] object Interpreter:
 
   private object Loop:
     val initial: Loop =
-      Loop(RunState.initial, 0L, Vector.empty, Vector.empty, Vector.empty, delivering = true)
+      Loop(RunState.initial, Journal.empty, Vector.empty, Vector.empty, delivering = true)
 
   def start[F[_]](
       agent: Agent[F],
@@ -244,11 +243,9 @@ private[runtime] object Interpreter:
     private def record(current: Loop, obs: Observation): F[Recorded] =
       F.realTime.flatMap { now =>
         val t = Machine.transition(spec, current.state, obs)
-        val entry = JournalEntry(current.sequence + 1, now.toMillis, obs)
         val next = Loop(
           t.state,
-          entry.sequence,
-          current.journal :+ entry,
+          current.journal.record(obs, t, now.toMillis),
           current.commands ++ t.commands,
           current.events ++ t.events,
           current.delivering

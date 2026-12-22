@@ -148,11 +148,10 @@ class InterpreterSuite extends CatsEffectSuite:
       a = agent(model, Vector(s.lookup, s.refund), Some(Approver.allowAll[IO]))
       result <- rt.runToEnd(a, hello)
     yield
-      assertEquals(result.journal.map(_.sequence), (1L to result.journal.size.toLong).toVector)
-      assertEquals(Machine.run(a.spec, result.observations), result.trace)
-      val json = result.journal.asJson.noSpaces
-      val replayed = decode[Vector[JournalEntry]](json).map(j => Machine.run(a.spec, j.map(_.observation)))
-      assertEquals(replayed, Right(result.trace))
+      assertEquals(result.journal.entries.map(_.sequence), (1L to result.journal.size.toLong).toVector)
+      assertEquals(Replay.run(a.spec, result.journal), Right(result.trace))
+      val replayed = decode[Journal](result.journal.asJson.noSpaces).map(Replay.run(a.spec, _))
+      assertEquals(replayed, Right(Right(result.trace)))
 
   // ---- validation, approval and denial ----
 

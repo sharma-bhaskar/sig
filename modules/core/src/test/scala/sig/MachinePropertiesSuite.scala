@@ -17,6 +17,8 @@
 package sig
 
 import io.circe.Json
+import io.circe.parser.decode
+import io.circe.syntax.*
 import munit.ScalaCheckSuite
 import org.scalacheck.{Gen, Prop}
 import org.scalacheck.Prop.{forAll, propBoolean}
@@ -442,6 +444,63 @@ class MachinePropertiesSuite extends ScalaCheckSuite:
               s.budget.maxConcurrentTools
           case _ => true
       }
+    }
+
+  // ---- replay (increment 9) ----
+
+  property("replaying a run's journal reproduces its trace exactly"):
+    forAll(Gen.oneOf(genAny.map((spec, _)), genConcurrencyCase)) { (s, obs) =>
+      Replay.run(s, Journal.of(s, obs)) == Right(Machine.run(s, obs))
+    }
+
+  property("a journal survives a JSON round trip and replays identically"):
+    forAll(genConcurrencyCase) { (s, obs) =>
+      val journal = Journal.of(s, obs)
+      val back = decode[Journal](journal.asJson.noSpaces)
+      back == Right(journal) && back.toOption.flatMap(Replay.run(s, _).toOption).contains(Machine.run(s, obs))
+    }
+
+  /** Specs that differ from `spec` in ways that change, sooner or later, what the machine issues. */
+  private val changedSpecs: Vector[AgentSpec] = Vector(
+    specWith(searchSpec, lookupSpec), // the refund tool removed
+    specWith(searchSpec, lookupSpec, guardedRefundSpec), // refunds now need approval
+    // Same tools and instructions, so the first model call is identical: these diverge later, if at all.
+    sameRequest(retry = RetryPolicy(1)),
+    sameRequest(budget = Budget.default.copy(maxConcurrentTools = 1)),
+    sameRequest(budget = Budget.default.copy(maxModelCalls = 2))
+  )
+
+  private def sameRequest(budget: Budget = Budget.default, retry: RetryPolicy = RetryPolicy(2)): AgentSpec =
+    AgentSpec
+      .of(Some("You are a support agent."), Vector(searchSpec, lookupSpec, refundSpec), budget, retry)
+      .fold(e => throw e, identity)
+
+  test("coverage: changed agents diverge at the first entry, later, or not at all"):
+    val divergences = sampleOf(400, Gen.zip(genRun(60), Gen.oneOf(changedSpecs))).map { (obs, changed) =>
+      Replay.run(changed, Journal.of(spec, obs)) match
+        case Left(ReplayError.Divergence(sequence, _, _, _)) => Some(sequence)
+        case _ => None
+    }
+    assert(divergences.contains(Some(1L)), "no divergence at the first entry")
+    assert(divergences.exists(_.exists(_ > 1L)), "no divergence after the first entry")
+    assert(divergences.contains(None), "no replay that succeeds with a changed agent")
+
+  property("with a changed agent, replay fails at exactly the first entry whose commands differ"):
+    forAll(genRun(60), Gen.oneOf(changedSpecs)) { (obs, changed) =>
+      val before = stepsOf(obs, spec).map(_._3.commands)
+      val after = stepsOf(obs, changed)
+      val firstDifference = before.zip(after).indexWhere((was, now) => was != now._3.commands)
+      Replay.run(changed, Journal.of(spec, obs)) match
+        case Left(ReplayError.Divergence(sequence, observation, expected, actual)) =>
+          (sequence == firstDifference.toLong + 1) :| s"diverged at $sequence, first difference at ${firstDifference + 1}" &&
+          observation == obs(firstDifference) && expected == before(firstDifference).map(CommandDigest.of) &&
+          actual == after(firstDifference)._3.commands
+        case Right(trace) =>
+          (firstDifference == -1) :| "replay succeeded despite a difference" && trace == Machine.run(
+            changed,
+            obs
+          )
+        case Left(other) => false :| s"unexpected $other"
     }
 
   // ---- execution lifecycle (increment 8) ----
