@@ -101,11 +101,13 @@ object LiveRunDemo extends IOApp.Simple:
         s"Tokens:        ${result.state.tokensCounted} (${result.state.ledger.size} ledger entries)"
       )
       _ <- IO.println(s"Journal:       ${result.journal.size} observations")
-      replay = Machine.run(agent.spec, result.observations)
+      replay = Replay.run(agent.spec, result.journal)
       _ <- IO.println(
-        s"Replaying the journal through the pure machine reproduces the trace: ${replay == result.trace}"
+        s"Replaying the journal through the pure machine reproduces the trace: ${replay.exists(_ == result.trace)}"
       )
-      _ <- IO.raiseError(IllegalStateException("replay diverged")).whenA(replay != result.trace)
+      _ <- IO
+        .raiseError(IllegalStateException(s"replay failed: $replay"))
+        .whenA(!replay.exists(_ == result.trace))
     yield ()
   }
 

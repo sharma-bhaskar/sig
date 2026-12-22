@@ -55,12 +55,12 @@ object TestingAndReplay extends IOApp.Simple:
         assert(result.outcome == Outcome.Succeeded("Refunded."))
         assert(asked.map(_.call.name) == Vector(ToolName("refund")))
 
-        // Replay: the journal of observations reproduces the run exactly, with no model, tool or clock.
-        assert(Machine.run(agent.spec, result.observations) == result.trace)
+        // Replay: the journal reproduces the run exactly, with no model, tool, approver or clock, and checks
+        // that the agent still issues the same commands at every step.
+        assert(Replay.run(agent.spec, result.journal).exists(_ == result.trace))
         // The journal is plain JSON, so it can be stored and replayed later.
         val stored = result.journal.asJson.noSpaces
-        val restored = decode[Vector[JournalEntry]](stored).map(_.map(_.observation))
-        assert(restored.map(Machine.run(agent.spec, _)).exists(_ == result.trace))
+        assert(decode[Journal](stored).flatMap(Replay.run(agent.spec, _)).exists(_ == result.trace))
       // end:testing
     }
     .flatMap(_ => IO.println("Scripted run, approval and replay all checked."))

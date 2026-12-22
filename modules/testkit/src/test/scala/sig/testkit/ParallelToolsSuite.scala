@@ -105,12 +105,12 @@ class ParallelToolsSuite extends CatsEffectSuite:
     case Observation.ToolFinished(cmd, _) => cmd
   }
 
-  /** Replays the journal through the pure machine, directly and after a JSON round trip. */
+  /** Replays the journal, directly and after a JSON round trip, checking every recorded command. */
   private def assertReplays(a: Agent[IO], result: RunResult): Unit =
-    assertEquals(Machine.run(a.spec, result.observations), result.trace)
-    val json = result.journal.asJson.noSpaces
-    val back = decode[Vector[JournalEntry]](json).fold(throw _, identity)
-    assertEquals(Machine.run(a.spec, back.map(_.observation)), result.trace)
+    assertEquals(Replay.run(a.spec, result.journal), Right(result.trace))
+    val back = decode[Journal](result.journal.asJson.noSpaces).fold(throw _, identity)
+    assertEquals(back, result.journal)
+    assertEquals(Replay.run(a.spec, back), Right(result.trace))
 
   /** At no point of the event record are more tool bodies started and unfinished than `limit`. */
   private def maxOutstanding(result: RunResult): Int =

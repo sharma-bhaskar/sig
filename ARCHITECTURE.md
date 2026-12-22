@@ -446,21 +446,39 @@ counts, and stays labelled as one. Budget invariants, checked by property tests 
 3. A run stopped by a budget issues no further `CallModel` or `ExecuteTool`, and is stopped only when the limit
    really leaves no room.
 
-## 8. Deterministic replay (increment 9)
+## 8. Deterministic replay (increment 9, implemented)
 
-**Definition.** Replay feeds a journal's observations, in recorded order, to the same machine through the
-ReplayInterpreter. It succeeds when every command the machine issues matches the command the next recorded
-observation answers, and the resulting events and outcome equal the recorded ones.
+**Definition.** `Replay.run(spec, journal)` feeds a journal's observations, in recorded order, to the same pure
+machine. At every entry it compares the commands the machine issues now with the commands recorded then; it
+succeeds with the run's trace (state, commands, events) when they match at every entry.
 
-**Recorded:** every observation, with sequence number, timestamp and the command id it answers: each model chunk,
-model completion and usage, model failures, tool outcomes (including `Unknown`), approvals, deadline and cancel
-signals, and late settlements. Order is the sequencer's order (section 4.1).
+**The journal** (`Journal`, in `sig-core`): a header with the format version, then one `JournalEntry` per
+observation: its sequence number (from 1, the sequencer's order, section 4.1), the wall-clock time it was
+accepted (informational, never read by replay), the observation, and `issued`, the digests of the commands the
+machine issued in response. A `CommandDigest` is the SHA-256 of the command's canonical JSON (sorted keys).
+Digests rather than commands, because each `CallModel` carries the whole conversation: storing it at every
+step would make journals grow quadratically.
 
-**Never done during replay:** call a model, run a tool body, ask a human, read the real clock. Unknown outcomes
-stay unknown; replay does not re-execute a side effect to find out.
+**Recorded:** every observation the run accepted, including those after the finish (abandonments and late
+terminations): each model chunk, completion and usage, model failures, tool starts, timeouts, abandonments and
+outcomes (including `Unknown`), approvals, deadline and cancel signals. `RunHandle.result` holds the journal at
+the finish; `RunHandle.settled` holds it once every execution has terminated. Both replay.
 
-**Divergence:** a different command than recorded stops replay with `ReplayDivergence(seq, expected, actual)`.
-The journal header records the machine version and an agent-spec hash.
+**Never done during replay:** call a model, run a tool body, ask an approver, read a clock, generate an id.
+Replay is a pure function of the spec and the journal; none of these is reachable from it. Unknown outcomes
+stay unknown; replay never re-executes a side effect to find out.
+
+**Failures** (`ReplayError`):
+
+- `Divergence(sequence, observation, expected, actual)`: at the first entry where the machine now issues
+  different commands. A changed agent diverges at the first command it affects: tool specs, policies and
+  instructions travel in every `CallModel`, so changing them diverges at the first entry; a budget or retry
+  change diverges only where it first matters, or never.
+- `OutOfSequence(expected, found)`: an entry is missing or out of place.
+- `UnsupportedFormat(found, supported)`: a journal format this version does not read.
+
+A changed agent whose commands do not change (for example a larger budget that the run never reached)
+replays successfully: replay checks behaviour, not configuration.
 
 ## 9. Modules
 

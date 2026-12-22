@@ -1,6 +1,6 @@
 # ADR-0007: Deterministic replay from an observation journal
 
-Status: Proposed (revised 2026-12-20: observed ordering and unknown outcomes)
+Status: Proposed (revised 2026-12-20: observed ordering and unknown outcomes; revised 2026-12-22: implemented in increment 9)
 
 ## What
 A journal is the ordered list of observations of a run, each with a sequence number, a recorded timestamp and
@@ -25,6 +25,17 @@ events and outcome equal the recorded ones. Otherwise it fails with `ReplayDiver
   completions, and cancel and deadline signals relative to everything else.
 - Unknown tool outcomes are replayed as unknown. Replay never re-executes a side effect to resolve one (ADR-0015).
 - M0 keeps journals in memory and round-trips them through Circe JSON. No persistence.
+
+## As implemented (increment 9)
+- The journal is `Journal(header, entries)` in `sig-core`. The header holds only the format version. Each entry
+  holds the observation and the SHA-256 digests of the commands the machine issued in response, so replay
+  compares commands without storing them (a `CallModel` carries the whole conversation).
+- Replay is a pure function, `Replay.run(spec, journal)`, not an interpreter: with no effects reachable, the
+  "no model, tool, approval or clock during replay" guarantee holds by construction.
+- No agent-definition hash in the header: divergence is detected by the commands themselves, at the first entry
+  they differ, which is more precise than refusing any changed agent up front. A changed agent whose commands
+  do not change replays successfully.
+- The command id each observation answers is inside the observation; it is not stored separately.
 
 ## Why not
 - **Record HTTP traffic (VCR-style):** replays at the wrong layer; tool side effects and timing are not covered.
