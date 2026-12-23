@@ -372,6 +372,7 @@ sbt "examples/runMain sig.examples.TypedTools"             # typed tools, valida
 sbt "examples/runMain sig.examples.CustomModel"            # a custom ChatModel
 sbt "examples/runMain sig.examples.BudgetsAndCancellation" # budgets and cancelling a run
 sbt "examples/runMain sig.examples.TestingAndReplay"       # scripted tests and replay
+sbt "examples/runMain sig.examples.SupportAgentDemo"       # the M0 demo: approvals, a denial, a cancel, replay
 sbt examples/run                                           # a support agent, with its event stream
 sbt "examples/runMain sig.examples.PureMachineDemo"        # the state machine, one observation at a time
 ```

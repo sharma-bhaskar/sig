@@ -31,8 +31,8 @@ Refinements from the review:
 | 8. Cancellation, finalization and abandonment | Done, merged | Increment 8: cancellation, finalization and abandonment |
 | Type safety and quickstart | Done, merged | Type safety: strict equality, typed validation errors; README quickstart |
 | Identity, README and model-integration review | Done, merged | Docs: SIG identity, developer README, model integration review |
-| 9. Journal and replay | Done, awaiting review | Increment 9: versioned journal and verified replay |
-| 10 | Not started | |
+| 9. Journal and replay | Done, merged | Increment 9: versioned journal and verified replay |
+| 10. Demo and retrospective | Done, awaiting review | Increment 10: M0 demo and retrospective |
 
 Deviations so far, each reflected in ARCHITECTURE.md:
 
@@ -66,6 +66,9 @@ Deviations so far, each reflected in ARCHITECTURE.md:
   format header and per-entry command digests (SHA-256 of canonical JSON) instead of storing commands. The
   header has no agent hash: divergence is found by the commands, at the first entry they differ. The
   end-to-end property runs 40 generated scripts under `TestControl` rather than ScalaCheck in the testkit.
+- Increment 10: the demo is a new `SupportAgentDemo` rather than an extension of `LiveRunDemo`, so each stays
+  short. The generated interpreter schedules were raised from 40 to 200 cases to meet exit criterion 2. The
+  retrospective is [docs/M0_RETROSPECTIVE.md](docs/M0_RETROSPECTIVE.md).
 - After increment 8: the build compiles with `-language:strictEquality` (data types derive `CanEqual`;
   functions, fibers and tools deliberately do not). Validation returns typed problems (`InvalidAgentSpec`,
   `InvalidAgent`, `InvalidRuntimeConfig`) instead of strings. `RunResult` carries its outcome, so

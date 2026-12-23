@@ -336,7 +336,7 @@ class ParallelToolsSuite extends CatsEffectSuite:
     )
 
   test("randomized schedules: bodies run only after an accepted start, within the bound, and replay exactly"):
-    val seeds = (1 to 40).toList
+    val seeds = (1 to 200).toList
     seeds.traverse_ { seed =>
       val rnd = Random(seed)
       val limit = 1 + rnd.nextInt(3)

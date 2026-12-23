@@ -28,7 +28,8 @@ ThisBuild / githubWorkflowBuildPostamble += WorkflowStep.Sbt(
     "examples/runMain sig.examples.TypedTools",
     "examples/runMain sig.examples.CustomModel",
     "examples/runMain sig.examples.BudgetsAndCancellation",
-    "examples/runMain sig.examples.TestingAndReplay"
+    "examples/runMain sig.examples.TestingAndReplay",
+    "examples/runMain sig.examples.SupportAgentDemo"
   ),
   name = Some("Run the examples"),
   cond = Some("matrix.java == 'temurin@17' && matrix.os == 'ubuntu-22.04'")
